@@ -1147,8 +1147,9 @@ class MLForecast:
             # polars casts naive to aware silently
             if getattr(got, "time_zone", None) != getattr(expected, "time_zone", None):
                 raise ValueError(msg)
-            # int -> datetime reads ns since 1970; float -> int truncates
-            if col == time_col and (
+            # int -> datetime reads ns since 1970; float -> int truncates;
+            # int -> pandas object keeps the ints, so string ids match nothing
+            if (
                 got.is_temporal() != expected.is_temporal()
                 or got.is_float() != expected.is_float()
                 or got.is_integer() != expected.is_integer()

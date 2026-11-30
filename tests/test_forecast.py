@@ -768,6 +768,26 @@ def test_recursive_forecast_fitted_values_on_demand_rejects_missing_id_column():
         fcst.forecast_fitted_values(h=2, train_df=df.drop(columns="unique_id"))
 
 
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("fit_int_ids", [False, True])
+def test_recursive_forecast_fitted_values_on_demand_rejects_other_id_kind(
+    engine, fit_int_ids
+):
+    # int -> pandas object keeps the ints, so string ids would match nothing
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    str_ids = df.assign(unique_id=df["unique_id"].astype(str).str[-1])
+    int_ids = str_ids.assign(unique_id=str_ids["unique_id"].astype(int))
+    fit_df, train = (int_ids, str_ids) if fit_int_ids else (str_ids, int_ids)
+    if engine == "polars":
+        fit_df, train = pl.from_pandas(fit_df), pl.from_pandas(train)
+    fcst = MLForecast(
+        models=LinearRegression(), freq="D" if engine == "pandas" else "1d", lags=[1]
+    )
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    with pytest.raises(ValueError, match="dtype used in `fit`"):
+        fcst.forecast_fitted_values(h=2, train_df=train)
+
+
 def test_recursive_forecast_fitted_values_on_demand_h_requires_train_df_without_cache():
     df = generate_daily_series(2, min_length=50, max_length=50)
     fcst = MLForecast(
