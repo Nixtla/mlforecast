@@ -1134,10 +1134,11 @@ class MLForecast:
                 "`train_df` must use the same dataframe library as the data "
                 f"passed to `fit` (got {got}, expected {expected})."
             )
-        casted = {}
-        for col in (id_col, time_col):
+        for col in (id_col, time_col, target_col, *self.ts._future_input_cols):
             if col not in train.columns:
                 raise ValueError(f"`train_df` is missing the `{col}` column.")
+        casted = {}
+        for col in (id_col, time_col):
             got, expected = train.schema[col], one_step.schema[col]
             source, target = train_df[col].dtype, self.fcst_fitted_values_[col].dtype
             msg = (

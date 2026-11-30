@@ -760,12 +760,13 @@ def test_recursive_forecast_fitted_values_on_demand_keeps_lexical_ordering():
     assert fcst.forecast_fitted_values(h=2)["unique_id"].dtype == h1["unique_id"].dtype
 
 
-def test_recursive_forecast_fitted_values_on_demand_rejects_missing_id_column():
-    df = generate_daily_series(2, min_length=50, max_length=50)
+@pytest.mark.parametrize("col", ["unique_id", "y", "x"])
+def test_recursive_forecast_fitted_values_on_demand_rejects_missing_column(col):
+    df = generate_daily_series(2, min_length=50, max_length=50).assign(x=1.0)
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
     fcst.fit(df, fitted=True, cache_train_df=False)
-    with pytest.raises(ValueError, match="missing the `unique_id` column"):
-        fcst.forecast_fitted_values(h=2, train_df=df.drop(columns="unique_id"))
+    with pytest.raises(ValueError, match=f"missing the `{col}` column"):
+        fcst.forecast_fitted_values(h=2, train_df=df.drop(columns=col))
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
