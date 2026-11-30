@@ -150,10 +150,7 @@ def mlforecast_objective(
             id_cols = [id_col, time_col, target_col]
             if weight_col is not None:
                 id_cols.append(weight_col)
-            future_cols = mlf.ts._future_input_cols
-            X_df: Optional[DataFrame] = (
-                valid[[id_col, time_col, *future_cols]] if future_cols else None
-            )
+            X_df = mlf.ts._future_inputs(valid)
             if should_fit:
                 fcst = mlf
             else:

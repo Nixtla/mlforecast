@@ -197,8 +197,7 @@ def _frozen_backtest(
     for i, (cutoffs, train, valid) in enumerate(splits):
         if i == 0 and train_ends is not None:
             _check_out_of_sample(cutoffs, train_ends, id_col)
-        X_df = valid[[id_col, time_col, *future_cols]] if future_cols else None
-        preds = fcst._transfer(train, None).predict(h=h, X_df=X_df)
+        preds = fcst._transfer(train, None).predict(h=h, X_df=ts._future_inputs(valid))
         preds = ufp.join(preds, cutoffs, on=id_col, how="left")
         joined = ufp.join(
             valid[[id_col, time_col, target_col]],
@@ -402,7 +401,7 @@ class MLForecast:
         target_col: str,
         static_features: Optional[List[str]],
         weight_col: Optional[str],
-        non_feature_cols: Optional[Sequence[str]],
+        non_feature_cols: Optional[List[str]],
     ) -> List[str]:
         return _get_dynamic_exog_cols(
             df_columns,
@@ -424,7 +423,7 @@ class MLForecast:
         horizon_features: Optional[Dict[int, List[str]]],
         horizon_feature_templates: Optional[List[str]],
         weight_col: Optional[str],
-        non_feature_cols: Optional[Sequence[str]],
+        non_feature_cols: Optional[List[str]],
     ) -> Dict[int, List[str]]:
         if horizon_features is not None and horizon_feature_templates is not None:
             raise ValueError(
@@ -558,7 +557,7 @@ class MLForecast:
         weight_col: Optional[str] = None,
         validate_data: bool = True,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> Union[DFType, Tuple[DFType, np.ndarray]]:
         """Add the features to `data`.
 
@@ -637,7 +636,7 @@ class MLForecast:
         as_numpy: Optional[bool] = None,
         validate_data: bool = True,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "MLForecast":
         """Build the internal state from `df` without computing the features.
 
@@ -668,12 +667,14 @@ class MLForecast:
             horizon_feature_templates (list of str, optional): Template patterns for horizon-specific dynamic exogenous features, e.g. ['feature_h{h}']. Defaults to None.
             as_numpy (bool, optional): Whether prediction passes a numpy array to the model instead of a dataframe. When None, any value from a previous fit is preserved (False for a fresh instance). Defaults to None.
             validate_data (bool): Run data quality validations before warming up. Warns about missing dates and raises on duplicate rows. Defaults to True.
-            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. When None, keeps the ones from the last fit that are in `df`; pass `[]` to make every column a feature. Defaults to None.
 
         Returns:
             MLForecast: Forecast object with the internal state built from `df`.
         """
         self._validate_data_or_warn(df, id_col, time_col, validate_data)
+        if non_feature_cols is None:
+            non_feature_cols = self.ts._kept_non_feature_cols(df)
         resolved_horizon_features = None
         if horizon_features is not None or horizon_feature_templates is not None:
             effective_max_horizon = max_horizon
@@ -854,7 +855,7 @@ class MLForecast:
         h: int = 1,
         as_numpy: bool = False,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> DFType:
         """Compute conformity scores.
 
@@ -1161,6 +1162,11 @@ class MLForecast:
             for uid, group in one_step_pd.groupby(id_col, observed=True)
         }
         dynamic = self.ts._future_input_cols
+        x_cols = [id_col, time_col, *dynamic]
+        obs_cols = [id_col, time_col, target_col, *dynamic]
+        key_statics = [
+            c for c in self.ts._key_cols if c in self.ts.static_features_.columns
+        ]
         model_names = list(self.models_.keys())
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(self.ts.static_features_, pd.DataFrame):
@@ -1187,11 +1193,11 @@ class MLForecast:
             # Fit once on the first valid origin and then move through origins with updates.
             first_origin = valid_origins[0]
             hist = group.iloc[: first_origin + 1]
-            hist = hist[[id_col, time_col, target_col, *dynamic]]
+            hist = hist[[id_col, time_col, target_col, *key_statics, *dynamic]]
             # a one-series instance wearing the parent's statics and feature
-            # order, since `hist` carries neither
+            # order; `hist` only carries the static key columns
             temp_ts = self.ts._clone_warm(
-                hist, static_features=[id_col], non_feature_cols=None
+                hist, static_features=[id_col, *key_statics], non_feature_cols=None
             )
             temp_ts.static_features_ = static_features_pd[
                 static_features_pd[id_col].eq(uid)
@@ -1199,21 +1205,19 @@ class MLForecast:
             temp_ts.static_features = self.ts.static_features
             temp_ts.features_order_ = list(self.ts.features_order_)
 
+            obs_frame = group[obs_cols]
             current_origin = first_origin
             for origin_idx in valid_origins:
                 if origin_idx > current_origin:
                     # Advance the state to the current origin with observed values.
                     for update_idx in range(current_origin + 1, origin_idx + 1):
-                        obs = group.iloc[[update_idx]][[id_col, time_col, target_col]]
-                        temp_ts.update(obs)
+                        temp_ts.update(obs_frame.iloc[[update_idx]])
                     current_origin = origin_idx
 
                 future = group.iloc[origin_idx + 1 : origin_idx + h + 1]
                 if future.shape[0] < h:
                     continue
-                X_df = None
-                if dynamic:
-                    X_df = future[[id_col, time_col, *dynamic]]
+                X_df = future[x_cols] if dynamic else None
                 preds = temp_ts.predict(models=self.models_, horizon=h, X_df=X_df)
                 pred_last = preds.iloc[-1]
                 target_idx = origin_idx + h
@@ -1258,7 +1262,7 @@ class MLForecast:
         validate_data: bool = True,
         cache_train_df: bool = True,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "MLForecast":
         """Apply the feature engineering and train the models.
 
@@ -1601,7 +1605,7 @@ class MLForecast:
         """Forecaster that uses the trained models to continue the series in `df`.
 
         Args:
-            df (pandas or polars DataFrame): Series data to continue from. Should have the same structure as the one used to fit the model, including any features and the columns listed in `non_feature_cols` at fit.
+            df (pandas or polars DataFrame): Series data to continue from. Should have the same structure as the one used to fit the model, including any features and the `bucket_by` columns. Other columns listed in `non_feature_cols` at fit can be left out.
             method (Recalibration, ErrorScaling or ScaleAlignment, optional): How to compute the prediction intervals of the series in `df`, from `df` when `transfer` is called. The backtest windows of series seen during training (matched by id) must start after the end of their training data. Defaults to None (no prediction intervals).
 
         Returns:
@@ -1907,7 +1911,7 @@ class MLForecast:
         weight_col: Optional[str] = None,
         validate_data: bool = True,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> DFType:
         """Perform time series cross validation.
         Creates `n_windows` splits where each window has `h` test periods,
@@ -2051,10 +2055,7 @@ class MLForecast:
                     )
                     fitted_values = ufp.assign_columns(fitted_values, "fold", i_window)
                     cv_fitted_values.append(fitted_values)
-                future_cols = self.ts._future_input_cols
-                X_df: Optional[DataFrame] = (
-                    valid[[id_col, time_col, *future_cols]] if future_cols else None
-                )
+                X_df = self.ts._future_inputs(valid)
                 if should_fit:
                     fcst = self
                 else:

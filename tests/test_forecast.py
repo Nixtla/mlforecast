@@ -286,9 +286,7 @@ def test_recursive_forecast_fitted_values_on_demand_h_rejects_global_group_tfms(
     )
     fcst.fit(df, fitted=True, static_features=[])
 
-    with pytest.raises(
-        ValueError, match="not supported.*bucket_by doesn't include"
-    ):
+    with pytest.raises(ValueError, match="not supported.*bucket_by doesn't include"):
         fcst.forecast_fitted_values(h=2)
 
 
@@ -2931,7 +2929,10 @@ def test_non_feature_cols_cross_validation(aux_cols_series):
         assert statics[0] not in models["rec"].fit_feature_names_
 
 
-@pytest.mark.parametrize("value", [True, False, "static_0"])
+@pytest.mark.parametrize(
+    "value",
+    [True, False, "static_0", ("static_0",), {"static_0"}, {"static_0": False}],
+)
 def test_non_feature_cols_rejects_non_lists(aux_cols_series, value):
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
     with pytest.raises(TypeError, match="takes a list of column names"):
@@ -3005,21 +3006,144 @@ def test_non_feature_cols_transfer(aux_cols_series):
         lags=[1],
         lag_transforms={1: [RollingMean(7, bucket_by=[statics[0]])]},
     )
-    fcst.fit(aux_cols_series, static_features=statics, non_feature_cols=[statics[0]])
-    new = aux_cols_series[aux_cols_series["unique_id"].isin(["id_00", "id_01"])]
+    df = aux_cols_series.assign(note=1.0)
+    fcst.fit(df, static_features=statics, non_feature_cols=[statics[0], "note"])
+    new = df[df["unique_id"].isin(["id_00", "id_01"])]
     transferred = fcst.transfer(new)
+    assert transferred.ts.non_feature_cols == [statics[0], "note"]
+    assert transferred.predict(3).shape[0] == 6
+    # a non-feature column that isn't a key isn't required
+    transferred = fcst.transfer(new.drop(columns="note"))
     assert transferred.ts.non_feature_cols == [statics[0]]
     assert transferred.predict(3).shape[0] == 6
-    with pytest.raises(ValueError, match="are not in the data"):
+    with pytest.raises(ValueError, match="must be static features or be provided"):
         fcst.transfer(new.drop(columns=statics[0]))
+    # nor is a static one
+    fcst.fit(aux_cols_series, static_features=statics, non_feature_cols=statics[:2])
+    transferred = fcst.transfer(new.drop(columns=["note", statics[1]]))
+    assert transferred.ts.non_feature_cols == [statics[0]]
+    assert transferred.ts.static_features == [statics[0], statics[2]]
+    assert transferred.predict(3).shape[0] == 6
+
+
+def test_non_feature_cols_failed_refit_keeps_settings(aux_cols_series):
+    statics = _statics(aux_cols_series)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(aux_cols_series, static_features=statics)
+    with pytest.raises(ValueError, match="are not in the data"):
+        fcst.fit(aux_cols_series, static_features=[], non_feature_cols=["nope"])
+    assert fcst.ts.static_features == statics
+
+
+def test_non_feature_cols_kept_by_history_warmup(aux_cols_series):
+    statics = _statics(aux_cols_series)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq="D",
+        lags=[1],
+        lag_transforms={1: [RollingMean(7, bucket_by=[statics[0]])]},
+    )
+    df = aux_cols_series.assign(note=1.0)
+    fcst.fit(df, static_features=statics, non_feature_cols=[statics[0], "note"])
+    expected = fcst.predict(3)
+    features = fcst.ts.features_order_
+    fcst.history_warmup(df, static_features=statics)
+    assert fcst.ts.features_order_ == features
+    pd.testing.assert_frame_equal(fcst.predict(3), expected)
+    fcst.history_warmup(df.drop(columns="note"), static_features=statics)
+    assert fcst.ts.features_order_ == features
+    fcst.history_warmup(df, static_features=statics, non_feature_cols=[])
+    assert {statics[0], "note"} <= set(fcst.ts.features_order_)
+
+
+def test_non_feature_cols_skipped_in_null_warning(aux_cols_series):
+    statics = _statics(aux_cols_series)
+    df = aux_cols_series.copy()
+    df[statics[0]] = df[statics[0]].where(df["unique_id"] != "id_00")
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(df, static_features=statics, non_feature_cols=[statics[0]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fcst.predict(2)
+
+
+def test_non_feature_key_skipped_in_x_df_null_warning(aux_cols_series):
+    df = _with_dynamic(aux_cols_series).drop(columns="aux")
+    statics = _statics(aux_cols_series)
+    fcst = MLForecast(
+        models=HistGradientBoostingRegressor(max_iter=5),
+        freq="D",
+        lags=[1],
+        lag_transforms={1: [ExpandingMean(bucket_by=["unique_id", "promo"])]},
+    )
+    fcst.fit(df, static_features=statics, non_feature_cols=["promo"])
+    future = _future_dynamic(fcst, 2).drop(columns="aux").astype({"promo": float})
+    future.loc[0, "promo"] = np.nan
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fcst.predict(2, X_df=future)
+    null_cols = [
+        c
+        for w in caught
+        if str(w.message).startswith("Found null values in ")
+        for c in str(w.message)[len("Found null values in ") : -1].split(", ")
+    ]
+    assert null_cols
+    assert "promo" not in null_cols
+
+
+def test_x_df_coverage_checked_without_future_inputs(aux_cols_series):
+    df = _with_dynamic(aux_cols_series)
+    statics = _statics(aux_cols_series)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(df, static_features=statics, non_feature_cols=["promo", "aux"])
+    future = _future_dynamic(fcst, 3)
+    with pytest.raises(ValueError, match="Found missing inputs in X_df"):
+        fcst.predict(3, X_df=future.iloc[1:])
+
+
+@pytest.mark.parametrize("with_static", [False, True])
+@pytest.mark.parametrize("non_feature_cols", [[], ["promo"]])
+def test_forecast_fitted_values_with_dynamic_key(
+    aux_cols_series, non_feature_cols, with_static
+):
+    df = _with_dynamic(aux_cols_series)
+    df = df[df["unique_id"].isin(["id_00", "id_01"])]
+    df = df.groupby("unique_id", observed=True).tail(40).drop(columns="aux")
+    statics = _statics(aux_cols_series)
+    key = statics[:1] if with_static else []
+    fcst = MLForecast(
+        models=HistGradientBoostingRegressor(max_iter=5),
+        freq="D",
+        lags=[1],
+        lag_transforms={1: [RollingMean(3, bucket_by=["unique_id", *key, "promo"])]},
+    )
+    fcst.fit(
+        df, static_features=statics, non_feature_cols=non_feature_cols, fitted=True
+    )
+    with pytest.warns(UserWarning, match="on demand"):
+        res = fcst.forecast_fitted_values(h=2)
+    # the last fitted value matches predicting from two steps before it
+    last = res.iloc[-1]
+    hist = df[df["ds"] <= last["ds"] - pd.Timedelta(days=2)]
+    future = df[df["ds"].between(hist["ds"].max(), last["ds"], inclusive="right")]
+    preds = fcst.transfer(hist).predict(2, X_df=future[["unique_id", "ds", "promo"]])
+    pred = preds[
+        (preds["unique_id"] == last["unique_id"]) & (preds["ds"] == last["ds"])
+    ]
+    np.testing.assert_allclose(
+        pred["HistGradientBoostingRegressor"], last["HistGradientBoostingRegressor"]
+    )
 
 
 def test_non_feature_cols_forecast_fitted_values_with_static(aux_cols_series):
     # the per-series history there has no static columns
     statics = _statics(aux_cols_series)
+    df = aux_cols_series[aux_cols_series["unique_id"].isin(["id_00", "id_01"])]
+    df = df.groupby("unique_id", observed=True).tail(40)
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
     fcst.fit(
-        aux_cols_series,
+        df,
         static_features=statics,
         non_feature_cols=[statics[0]],
         fitted=True,

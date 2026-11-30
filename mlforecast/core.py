@@ -250,6 +250,14 @@ def _parse_transforms(
     return transforms
 
 
+def _null_cols(frame: "nw.DataFrame", cols: List[str]) -> List[str]:
+    """The `cols` of `frame` that have nulls."""
+    if not cols:
+        return []
+    counts = frame.select(cols).null_count().row(0)
+    return [c for c, n in zip(cols, counts) if n]
+
+
 def _resolve_static_features(
     static_features: Optional[List[str]],
     df_columns: Sequence[str],
@@ -475,6 +483,11 @@ class TimeSeries:
                 *self._dynamic_key_cols,
             ]
         )
+
+    def _future_inputs(self, df: DataFrame) -> Optional[DataFrame]:
+        """The columns of `df` that `predict` needs in `X_df`, or None."""
+        cols = self._future_input_cols
+        return df[[self.id_col, self.time_col, *cols]] if cols else None
 
     @property
     def _dynamic_key_cols(self) -> List[str]:
@@ -918,7 +931,7 @@ class TimeSeries:
         keep_last_n: Optional[int] = None,
         weight_col: Optional[str] = None,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "TimeSeries":
         """Save the series values, ids and last dates."""
         validate_format(df, id_col, time_col, target_col)
@@ -926,12 +939,6 @@ class TimeSeries:
         validate_freq(df[time_col], self.freq)
         if ufp.is_nan_or_none(df[target_col]).any():
             raise ValueError(f"{target_col} column contains null values.")
-        self.id_col = id_col
-        self.target_col = target_col
-        self.time_col = time_col
-        self.weight_col = weight_col
-        self.keep_last_n = keep_last_n
-        self.static_features = static_features
         if non_feature_cols is not None and not isinstance(non_feature_cols, list):
             raise TypeError(
                 "non_feature_cols takes a list of column names, "
@@ -951,6 +958,12 @@ class TimeSeries:
                 f"The non_feature_cols {structural} are the id, time, target or "
                 "weight columns, which are never features."
             )
+        self.id_col = id_col
+        self.target_col = target_col
+        self.time_col = time_col
+        self.weight_col = weight_col
+        self.keep_last_n = keep_last_n
+        self.static_features = static_features
         self.non_feature_cols = non_feature_cols
         if static_features is not None and id_col in static_features:
             to_drop = [time_col, target_col]
@@ -1535,7 +1548,7 @@ class TimeSeries:
         weight_col: Optional[str] = None,
         horizon_features: Optional[Dict[int, List[str]]] = None,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> Union[DFType, Tuple[DFType, np.ndarray]]:
         """Add the features to `data` and save the required information for the predictions step.
 
@@ -1588,7 +1601,7 @@ class TimeSeries:
         horizon_features: Optional[Dict[int, List[str]]] = None,
         trim: bool = True,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "TimeSeries":
         """Build all internal state from `df` without materializing features.
 
@@ -1603,8 +1616,8 @@ class TimeSeries:
             id_col: Column that identifies each serie.
             time_col: Column that identifies each timestep.
             target_col: Column that contains the target.
-            static_features: Names of the features that are constant for each
-                serie. Other columns are dynamic.
+            static_features: Names of the columns that are constant for each
+                serie, whether or not they are features. Other columns are dynamic.
             keep_last_n: Keep only these many records from each serie. When
                 None it's inferred from the transforms, like in `fit_transform`.
             weight_col: Column that contains the sample weights.
@@ -1661,7 +1674,6 @@ class TimeSeries:
             static_features=self.static_features,
             keep_last_n=self.keep_last_n,
             weight_col=self.weight_col,
-            non_feature_cols=self.non_feature_cols,
         )
 
     def _fit_settings(self) -> Dict[str, Any]:
@@ -1701,6 +1713,10 @@ class TimeSeries:
             date_features_as_dummies=self.date_features_as_dummies,
         )
 
+    def _kept_non_feature_cols(self, df: DataFrame) -> List[str]:
+        """The non_feature_cols from the last fit that are in `df`."""
+        return [c for c in getattr(self, "non_feature_cols", []) if c in df.columns]
+
     def _clone_warm(
         self, df: DataFrame, *, trim: bool = False, **overrides: Any
     ) -> "TimeSeries":
@@ -1710,7 +1726,15 @@ class TimeSeries:
         default `trim=False` keeps the full history `df` provides.
         """
         out = self._clone_cold()
-        out.history_warmup(df, **{**self._fit_settings(), **overrides}, trim=trim)
+        settings = self._fit_settings()
+        settings["non_feature_cols"] = self._kept_non_feature_cols(df)
+        if self.static_features:
+            settings["static_features"] = [
+                c
+                for c in self.static_features
+                if c in df.columns or c not in self.non_feature_cols
+            ]
+        out.history_warmup(df, **{**settings, **overrides}, trim=trim)
         return out
 
     def _update_y(self, new: np.ndarray) -> None:
@@ -1905,13 +1929,10 @@ class TimeSeries:
                 # X_df is fixed for the whole predict; scan it once so the
                 # common no-nulls case skips the per-step check entirely
                 xdf_nw = nw.from_native(X_df, eager_only=True)
-                if xdf_nw.columns:
-                    xdf_null_counts = xdf_nw.null_count().row(0)
-                    self._xdf_null_cols = [
-                        c for c, n in zip(xdf_nw.columns, xdf_null_counts) if n
-                    ]
-                else:
-                    self._xdf_null_cols = []
+                feature_set = set(self.features_order_)
+                self._xdf_null_cols = _null_cols(
+                    xdf_nw, [c for c in xdf_nw.columns if c in feature_set]
+                )
             if self._xdf_null_cols:
                 row_nw = nw.from_native(X_row, eager_only=True).select(
                     self._xdf_null_cols
@@ -1973,21 +1994,16 @@ class TimeSeries:
         if getattr(self, "_static_null_src", None) is self.static_features_:
             return
         self._static_null_src = self.static_features_
-        self._static_null_cols: List[str] = []
         statics_nw = nw.from_native(self.static_features_, eager_only=True)
-        if statics_nw.columns:
-            static_null_counts = statics_nw.null_count().row(0)
-            self._static_null_cols = [
-                c for c, n in zip(statics_nw.columns, static_null_counts) if n
-            ]
+        feature_set = set(self.features_order_)
+        static_cols = [c for c in statics_nw.columns if c in feature_set]
+        self._static_null_cols = _null_cols(statics_nw, static_cols)
         # cache the statics restricted to actual model features (usually all
         # but the id column, which can itself be a feature when the user lists
         # it in static_features) so the per-step feature assembly doesn't
         # carry columns that the features_order_ selection drops at the end.
         # when no static column is a feature keep the full frame: it provides
         # the row count of new_x (e.g. no computed features at all)
-        feature_set = set(self.features_order_)
-        static_cols = [c for c in statics_nw.columns if c in feature_set]
         if static_cols and static_cols != statics_nw.columns:
             self._statics_keep = self.static_features_[static_cols]
         else:
@@ -2262,11 +2278,8 @@ class TimeSeries:
                         f"model inputs used during training: {missing}."
                     )
                 needed = [self.id_col, self.time_col, *future_input_cols]
-                if not future_input_cols:
-                    X_df = None
-                elif list(X_df.columns) != needed:
+                if list(X_df.columns) != needed:
                     X_df = X_df[needed]
-            if X_df is not None:
                 starts = ufp.offset_times(self.last_dates, self.freq, 1)
                 ends = ufp.offset_times(self.last_dates, self.freq, horizon)
                 expected_rows_X = len(self.uids) * horizon
@@ -2292,10 +2305,14 @@ class TimeSeries:
                         "You can get the expected structure by running `MLForecast.make_future_dataframe(h)` "
                         "or get the missing combinations in your current `X_df` by running `MLForecast.get_missing_future(h, X_df)`."
                     )
-                X_df = ufp.sort(X_df, [order_col, self.time_col])
-                X_df = ufp.drop_columns(
-                    X_df, [self.id_col, self.time_col, "_start", "_end", order_col]
-                )
+                if future_input_cols:
+                    X_df = ufp.sort(X_df, [order_col, self.time_col])
+                    X_df = ufp.drop_columns(
+                        X_df,
+                        [self.id_col, self.time_col, "_start", "_end", order_col],
+                    )
+                else:
+                    X_df = None
             if getattr(self, "max_horizon", None) is None:
                 preds = self._predict_recursive(
                     models=models,

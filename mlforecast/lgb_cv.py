@@ -70,14 +70,12 @@ def _update(bst, n):
 
 
 def _predict(ts, bst, valid, h, before_predict_callback, after_predict_callback):
-    future_cols = ts._future_input_cols
-    X_df = valid[[ts.id_col, ts.time_col, *future_cols]] if future_cols else None
     preds = ts.predict(
         {"Booster": bst},
         horizon=h,
         before_predict_callback=before_predict_callback,
         after_predict_callback=after_predict_callback,
-        X_df=X_df,
+        X_df=ts._future_inputs(valid),
     )
     return valid.merge(preds, on=[ts.id_col, ts.time_col], how="left")
 
@@ -203,7 +201,7 @@ class LightGBMCV:
         weight_col: Optional[str] = None,
         categorical_feature: Optional[List[str]] = None,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ):
         """Initialize internal data structures to iteratively train the boosters. Use this before calling partial_fit.
 
@@ -217,7 +215,7 @@ class LightGBMCV:
             step_size (int, optional): Step size between each cross validation window. If None it will be equal to `h`.
                 Defaults to None.
             params (dict, optional): Parameters to be passed to the LightGBM Boosters. Defaults to None.
-            static_features (list of str, optional): Names of the features that are constant for each serie and will be repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
                 Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
@@ -475,7 +473,7 @@ class LightGBMCV:
         weight_col: Optional[str] = None,
         categorical_feature: Optional[List[str]] = None,
         *,
-        non_feature_cols: Optional[Sequence[str]] = None,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> List[CVResult]:
         """Train boosters simultaneously and assess their performance on the complete forecasting window.
 
@@ -490,7 +488,7 @@ class LightGBMCV:
                 Defaults to None.
             num_iterations (int): Maximum number of boosting iterations to run. Defaults to 100.
             params (dict, optional): Parameters to be passed to the LightGBM Boosters. Defaults to None.
-            static_features (list of str, optional): Names of the features that are constant for each serie and will be repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
                 Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
