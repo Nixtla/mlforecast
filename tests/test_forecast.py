@@ -320,6 +320,82 @@ def test_recursive_forecast_fitted_values_on_demand_h_with_static_features():
     assert np.isfinite(fitted_h3["LinearRegression"].to_numpy()).all()
 
 
+def _issue_832_df():
+    parts = []
+    for uid, n in [("s0", 37), ("s1", 40), ("s2", 45)]:
+        promo = np.zeros(n, dtype=int)
+        promo[::5] = 1
+        parts.append(
+            pd.DataFrame(
+                {
+                    "unique_id": uid,
+                    "ds": pd.date_range(end="2024-03-01", periods=n, freq="D"),
+                    "y": np.arange(n, dtype=float),
+                    "promo": promo,
+                }
+            )
+        )
+    df = pd.concat(parts, ignore_index=True)
+    df["brand"] = df["unique_id"].str[-1].astype(int)
+    return df
+
+
+def _to_832_engine(pdf, engine):
+    if engine == "pandas":
+        return pdf
+    out = pl.from_pandas(pdf)
+    if engine == "polars_cat":
+        out = out.with_columns(pl.col("unique_id").cast(pl.Categorical))
+    return out
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "pandas",
+        "polars",
+        pytest.param(
+            "polars_cat",
+            marks=pytest.mark.filterwarnings(
+                "ignore::polars.exceptions.CategoricalRemappingWarning"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("h", [2, 3])
+def test_recursive_fitted_values_skip_origins_with_nan_steps(engine, h):
+    # issue #832: with promo in the key, promo rows 5 and 10 have no one-step
+    # value (empty bucket), so every origin whose h steps reach them is skipped
+    df = _issue_832_df()
+    fcst = MLForecast(
+        models={"lr": LinearRegression()},
+        freq="D" if engine == "pandas" else "1d",
+        lag_transforms={
+            1: [RollingMean(3, partition_by=["unique_id", "promo", "brand"])]
+        },
+    )
+    fcst.fit(_to_832_engine(df, engine), static_features=["brand"], fitted=True)
+    fitted = fcst.forecast_fitted_values(h=h)
+    if engine != "pandas":
+        fitted = fitted.to_pandas()
+    one_step = fcst.fcst_fitted_values_
+    if engine != "pandas":
+        one_step = one_step.to_pandas()
+    s1 = df[df["unique_id"] == "s1"].reset_index(drop=True)
+    valid = set(one_step.loc[one_step["unique_id"].astype(str) == "s1", "ds"])
+    expected = []
+    for origin in range(len(s1) - h):
+        if all(s1.loc[origin + k, "ds"] in valid for k in range(1, h + 1)):
+            hist = _to_832_engine(s1.iloc[: origin + 1], engine)
+            fut = s1.iloc[origin + 1 : origin + h + 1][["unique_id", "ds", "promo"]]
+            preds = fcst.transfer(hist).predict(h=h, X_df=_to_832_engine(fut, engine))
+            expected.append((s1.loc[origin + h, "ds"], preds["lr"][h - 1]))
+    got = fitted[fitted["unique_id"].astype(str) == "s1"]
+    assert len(expected) > 0
+    assert got["ds"].tolist() == [ds for ds, _ in expected]
+    np.testing.assert_allclose(got["lr"], [v for _, v in expected])
+
+
 @pytest.mark.parametrize(
     "engine",
     [
@@ -340,31 +416,10 @@ def test_recursive_forecast_fitted_values_on_demand_h_with_static_features():
     "key", [["unique_id", "promo", "brand"], ["unique_id", "promo"]]
 )
 def test_recursive_fitted_values_pooled_key_with_static_and_dynamic(key, engine):
-    # issue #832 frame
-    parts = []
-    for uid, n in [("s0", 37), ("s1", 40), ("s2", 45)]:
-        promo = np.zeros(n, dtype=int)
-        promo[::5] = 1
-        parts.append(
-            pd.DataFrame(
-                {
-                    "unique_id": uid,
-                    "ds": pd.date_range(end="2024-03-01", periods=n, freq="D"),
-                    "y": np.arange(n, dtype=float),
-                    "promo": promo,
-                }
-            )
-        )
-    df = pd.concat(parts, ignore_index=True)
-    df["brand"] = df["unique_id"].str[-1].astype(int)
+    df = _issue_832_df()
 
     def to_engine(pdf):
-        if engine == "pandas":
-            return pdf
-        out = pl.from_pandas(pdf)
-        if engine == "polars_cat":
-            out = out.with_columns(pl.col("unique_id").cast(pl.Categorical))
-        return out
+        return _to_832_engine(pdf, engine)
 
     fcst = MLForecast(
         # linear, so any change in a feature moves the predictions; the
@@ -3318,7 +3373,7 @@ def test_recursive_forecast_fitted_values_on_demand_skips_gaps_in_one_step_value
         group = group.reset_index(drop=True)
         valid = set(one_step.loc[one_step["unique_id"] == uid, "ds"])
         for origin in range(len(group) - 2):
-            if group.loc[origin + 1, "ds"] in valid:
+            if all(group.loc[origin + k, "ds"] in valid for k in (1, 2)):
                 pred = fcst.transfer(group.iloc[: origin + 1]).predict(h=2).iloc[-1]
                 rows.append((uid, group.loc[origin + 2, "ds"], pred["LinearRegression"]))
     assert len(rows) < 2 * 28

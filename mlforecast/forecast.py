@@ -1201,9 +1201,15 @@ class MLForecast:
         rows: List[int] = []
         out: Dict[str, list] = {m: [] for m in model_names}
         for _, group in work.group_by(id_col):
-            # origin i is valid if the row after it has a one-step value
-            group_rows = group[row_col].to_numpy()[1 : max(len(group) - h, 0) + 1]
-            valid_origins = np.flatnonzero(is_valid[group_rows]).tolist()
+            # origin i is valid if rows i+1..i+h all have one-step values: a
+            # dynamic key can send a step to a partition whose feature is still
+            # NaN, and each partition holds as many rows as in the one-step pass
+            n_origins = max(len(group) - h, 0)
+            group_valid = is_valid[group[row_col].to_numpy()]
+            ok = np.ones(n_origins, dtype=bool)
+            for k in range(1, h + 1):
+                ok &= group_valid[k : k + n_origins]
+            valid_origins = np.flatnonzero(ok).tolist()
             if not valid_origins:
                 continue
 
