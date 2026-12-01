@@ -2410,14 +2410,23 @@ class TimeSeries:
                     isinstance(self.uids, pl_Series)
                     and self.uids.dtype == pl.Categorical
                 ):
-                    # vertical_concat re-encodes the id as physical, but statics
-                    # are stacked positionally with uids, so sort lexically
-                    self.static_features_ = ufp.assign_columns(
-                        self.static_features_,
-                        self.id_col,
-                        self.static_features_[self.id_col].cast(self.uids.dtype),
+                    # vertical_concat's encoding can sort differently from uids,
+                    # and statics are paired with uids positionally, so take
+                    # the statics in uids order and reuse uids as their id
+                    statics = self.static_features_.with_columns(
+                        pl.col(self.id_col).cast(pl.String)
                     )
-                self.static_features_ = ufp.sort(self.static_features_, self.id_col)
+                    self.static_features_ = (
+                        self.uids.cast(pl.String)
+                        .to_frame(self.id_col)
+                        .with_row_index("_pos")
+                        .join(statics, on=self.id_col, how="left")
+                        .sort("_pos")
+                        .drop("_pos")
+                        .with_columns(self.uids.alias(self.id_col))
+                    )
+                else:
+                    self.static_features_ = ufp.sort(self.static_features_, self.id_col)
             # the outer join above can make the sizes float, which the offset
             # arithmetic in _advance_lag_transform_states needs as integers
             appended_counts = sizes["counts"].to_numpy().astype(np.int64)

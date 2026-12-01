@@ -418,3 +418,34 @@ def test_polars_lexical_categorical_update_keeps_ordering():
         assert fcst.ts.uids.to_list() == ["id_0", "id_1", "id_10", "id_2"]
         preds.append(fcst.predict(1)["LinearRegression"].to_numpy())
     np.testing.assert_allclose(preds[1], preds[0])
+
+
+@pytest.mark.filterwarnings("ignore::polars.exceptions.CategoricalRemappingWarning")
+def test_polars_categorical_update_new_series_keeps_statics_aligned():
+    full = pl.from_pandas(_series({"a": 12, "b": 12, "c": 12}))
+    full = full.with_columns(
+        pl.col("unique_id").replace_strict({"a": 0, "b": 100, "c": 200}).alias("brand")
+    )
+    preds = []
+    for dtype in (pl.String, pl.Categorical):
+        # cast from one frame, so b has a code between a and c
+        df = full.with_columns(pl.col("unique_id").cast(dtype))
+        fcst = MLForecast(freq="1d", models=[LinearRegression()], lags=[1])
+        fcst.fit(
+            df.filter(pl.col("unique_id").cast(pl.String) != "b"),
+            static_features=["brand"],
+        )
+        fcst.update(df.filter(pl.col("unique_id").cast(pl.String) == "b"))
+        pairs = sorted(
+            zip(
+                fcst.ts.uids.cast(pl.String).to_list(),
+                fcst.ts.static_features_["brand"].to_list(),
+            )
+        )
+        assert pairs == [("a", 0), ("b", 100), ("c", 200)]
+        preds.append(
+            fcst.predict(1)
+            .sort(pl.col("unique_id").cast(pl.String))["LinearRegression"]
+            .to_numpy()
+        )
+    np.testing.assert_allclose(preds[1], preds[0])
