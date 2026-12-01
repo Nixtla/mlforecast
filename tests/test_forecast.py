@@ -14,9 +14,7 @@ import xgboost as xgb
 from sklearn import set_config
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
-from sklearn.pipeline import make_pipeline
 from utilsforecast.feature_engineering import fourier, time_features
 from utilsforecast.processing import match_if_categorical
 
@@ -349,51 +347,25 @@ def _to_832_engine(pdf, engine):
     return out
 
 
-@pytest.mark.parametrize(
-    "engine",
-    [
-        "pandas",
-        "polars",
-        pytest.param(
-            "polars_cat",
-            marks=pytest.mark.filterwarnings(
-                "ignore::polars.exceptions.CategoricalRemappingWarning"
-            ),
-        ),
-    ],
-)
-@pytest.mark.parametrize("h", [2, 3])
-def test_recursive_fitted_values_skip_origins_with_nan_steps(engine, h):
-    # issue #832: with promo in the key, promo rows 5 and 10 have no one-step
-    # value (empty bucket), so every origin whose h steps reach them is skipped
-    df = _issue_832_df()
-    fcst = MLForecast(
-        models={"lr": LinearRegression()},
-        freq="D" if engine == "pandas" else "1d",
-        lag_transforms={
-            1: [RollingMean(3, partition_by=["unique_id", "promo", "brand"])]
-        },
-    )
-    fcst.fit(_to_832_engine(df, engine), static_features=["brand"], fitted=True)
-    fitted = fcst.forecast_fitted_values(h=h)
-    if engine != "pandas":
-        fitted = fitted.to_pandas()
-    one_step = fcst.fcst_fitted_values_
-    if engine != "pandas":
-        one_step = one_step.to_pandas()
-    s1 = df[df["unique_id"] == "s1"].reset_index(drop=True)
-    valid = set(one_step.loc[one_step["unique_id"].astype(str) == "s1", "ds"])
-    expected = []
-    for origin in range(len(s1) - h):
-        if all(s1.loc[origin + k, "ds"] in valid for k in range(1, h + 1)):
-            hist = _to_832_engine(s1.iloc[: origin + 1], engine)
-            fut = s1.iloc[origin + 1 : origin + h + 1][["unique_id", "ds", "promo"]]
-            preds = fcst.transfer(hist).predict(h=h, X_df=_to_832_engine(fut, engine))
-            expected.append((s1.loc[origin + h, "ds"], preds["lr"][h - 1]))
-    got = fitted[fitted["unique_id"].astype(str) == "s1"]
-    assert len(expected) > 0
-    assert got["ds"].tolist() == [ds for ds, _ in expected]
-    np.testing.assert_allclose(got["lr"], [v for _, v in expected])
+def _transfer_oracle(fcst, df, h, dynamic=()):
+    # h-step fitted values from `transfer`: each origin whose next h steps all
+    # have a one-step value gives row h-1 of predict
+    df = nw.from_native(df, eager_only=True).sort("unique_id", "ds")
+    one_step = nw.from_native(fcst.fcst_fitted_values_, eager_only=True)
+    valid = df.join(one_step.select("unique_id", "ds"), on=["unique_id", "ds"])
+    valid = set(zip(valid["unique_id"].to_list(), valid["ds"].to_list()))
+    cols = ["unique_id", "ds", *fcst.models_]
+    rows = []
+    for _, group in df.group_by("unique_id"):
+        keys = list(zip(group["unique_id"].to_list(), group["ds"].to_list()))
+        for origin in range(len(group) - h):
+            if all(keys[origin + k] in valid for k in range(1, h + 1)):
+                fut = group[origin + 1 : origin + h + 1].select(*cols[:2], *dynamic)
+                preds = fcst.transfer(group[: origin + 1].to_native()).predict(
+                    h=h, X_df=fut.to_native() if dynamic else None
+                )
+                rows.append(nw.from_native(preds, eager_only=True)[h - 1].select(cols))
+    return nw.concat(rows).sort("unique_id", "ds").to_pandas()
 
 
 @pytest.mark.parametrize(
@@ -410,48 +382,38 @@ def test_recursive_fitted_values_skip_origins_with_nan_steps(engine, h):
         ),
     ],
 )
+@pytest.mark.parametrize("h", [2, 3])
 # ["unique_id", "brand"] isn't a case: a static-only id key is rejected at fit
 # (each bucket would be a single series)
 @pytest.mark.parametrize(
     "key", [["unique_id", "promo", "brand"], ["unique_id", "promo"]]
 )
-def test_recursive_fitted_values_pooled_key_with_static_and_dynamic(key, engine):
+def test_recursive_fitted_values_skip_origins_with_nan_steps(key, engine, h):
+    # issue #832: with promo in the key, promo rows 5 and 10 have no one-step
+    # value (empty bucket), so every origin whose h steps reach them is skipped
     df = _issue_832_df()
-
-    def to_engine(pdf):
-        return _to_832_engine(pdf, engine)
-
     fcst = MLForecast(
-        # linear, so any change in a feature moves the predictions; the
-        # imputer handles the empty-bucket NaNs at early origins
-        models={"lr": make_pipeline(SimpleImputer(), LinearRegression())},
+        models={"lr": LinearRegression()},
         freq="D" if engine == "pandas" else "1d",
-        lag_transforms={1: [RollingMean(3, min_samples=1, partition_by=key)]},
+        lag_transforms={1: [RollingMean(3, partition_by=key)]},
     )
-    fcst.fit(to_engine(df), static_features=["brand"], fitted=True)
+    fcst.fit(_to_832_engine(df, engine), static_features=["brand"], fitted=True)
     # the mark covers the `transfer` slices below; h>1 itself must not re-encode
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        fitted = fcst.forecast_fitted_values(h=2)
+        fitted = fcst.forecast_fitted_values(h=h)
     assert not [
         w for w in caught if w.category is pl.exceptions.CategoricalRemappingWarning
     ]
     assert type(fitted) is type(fcst.fcst_fitted_values_)
     if engine != "pandas":
         fitted = fitted.to_pandas()
-    assert fitted["h"].eq(2).all() and len(fitted) > 0
-
-    # parity with predict from every origin of s1
-    s1 = df[df["unique_id"] == "s1"].reset_index(drop=True)
-    s1_fitted = fitted[fitted["unique_id"] == "s1"]
-    assert len(s1_fitted) > 0
-    for ds, value in zip(s1_fitted["ds"], s1_fitted["lr"]):
-        target = s1.index[s1["ds"] == ds][0]
-        hist, fut = s1.iloc[: target - 1], s1.iloc[target - 1 : target + 1]
-        preds = fcst.transfer(to_engine(hist)).predict(
-            h=2, X_df=to_engine(fut[["unique_id", "ds", "promo"]])
-        )
-        np.testing.assert_allclose(value, preds["lr"][1])
+    s1 = _to_832_engine(df[df["unique_id"] == "s1"], engine)
+    expected = _transfer_oracle(fcst, s1, h, dynamic=["promo"])
+    got = fitted[fitted["unique_id"].astype(str) == "s1"]
+    assert len(expected) > 0
+    assert got["ds"].tolist() == expected["ds"].tolist()
+    np.testing.assert_allclose(got["lr"], expected["lr"])
 
 
 @pytest.mark.parametrize(
@@ -549,17 +511,12 @@ def test_recursive_forecast_fitted_values_on_demand_keeps_mixed_type_category_id
     df["unique_id"] = pd.Categorical(df["unique_id"].astype(object))
     fcst = MLForecast(models={"lr": LinearRegression()}, freq="D", lags=[1, 2])
     fcst.fit(df, fitted=True, static_features=["brand"])
-    got = fcst.forecast_fitted_values(h=2)
+    got = fcst.forecast_fitted_values(h=2).sort_values(["unique_id", "ds"])
+    expected = _transfer_oracle(fcst, df, 2)
     assert len(got) == 36
-    assert (got["unique_id"].value_counts() == 12).all()
-    for uid, group in df.groupby("unique_id", observed=True):
-        group = group.reset_index(drop=True)
-        for origin_idx in range(2, len(group) - 2):
-            hist = group.iloc[: origin_idx + 1]
-            expected = fcst.transfer(hist).predict(h=2).iloc[-1]
-            row = got[(got["unique_id"] == uid) & (got["ds"] == expected["ds"])]
-            assert len(row) == 1
-            np.testing.assert_allclose(row["lr"].item(), expected["lr"])
+    assert got["unique_id"].tolist() == expected["unique_id"].tolist()
+    assert got["ds"].tolist() == expected["ds"].tolist()
+    np.testing.assert_allclose(got["lr"], expected["lr"])
 
 
 def test_recursive_forecast_fitted_values_on_demand_h_with_train_df_override():
@@ -3372,29 +3329,6 @@ def test_forecast_fitted_values_without_pooled_states():
         pd.testing.assert_frame_equal(fcst.forecast_fitted_values(h=2), expected)
 
 
-def test_recursive_forecast_fitted_values_on_demand_skips_gaps_in_one_step_values():
-    # drop mid-series rows from the one-step values: their origins are skipped
-    df = generate_daily_series(2, min_length=30, max_length=30)
-    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
-    fcst.fit(df, fitted=True, static_features=[])
-    fcst.fcst_fitted_values_ = fcst.fcst_fitted_values_.drop(index=[10, 11, 40])
-    one_step = fcst.fcst_fitted_values_
-    got = fcst.forecast_fitted_values(h=2).sort_values(["unique_id", "ds"])
-    rows = []
-    for uid, group in df.sort_values(["unique_id", "ds"]).groupby(
-        "unique_id", observed=True
-    ):
-        group = group.reset_index(drop=True)
-        valid = set(one_step.loc[one_step["unique_id"] == uid, "ds"])
-        for origin in range(len(group) - 2):
-            if all(group.loc[origin + k, "ds"] in valid for k in (1, 2)):
-                pred = fcst.transfer(group.iloc[: origin + 1]).predict(h=2).iloc[-1]
-                rows.append((uid, group.loc[origin + 2, "ds"], pred["LinearRegression"]))
-    assert len(rows) < 2 * 28
-    assert list(zip(got["unique_id"], got["ds"])) == [(u, d) for u, d, _ in rows]
-    np.testing.assert_allclose(got["LinearRegression"], [p for *_, p in rows])
-
-
 def test_recursive_forecast_fitted_values_on_demand_series_shorter_than_h():
     long_df = generate_daily_series(1, min_length=30, max_length=30)
     short = generate_daily_series(1, min_length=4, max_length=4).assign(
@@ -3405,11 +3339,6 @@ def test_recursive_forecast_fitted_values_on_demand_series_shorter_than_h():
     fcst.fit(df, fitted=True, static_features=[])
     got = fcst.forecast_fitted_values(h=6)
     assert "id_short" not in set(got["unique_id"].astype(str))
-    one_step = set(fcst.fcst_fitted_values_.query("unique_id == 'id_0'")["ds"])
-    expected = []
-    for origin in range(24):
-        if long_df["ds"].iloc[origin + 1] in one_step:
-            hist = long_df.iloc[: origin + 1]
-            expected.append(fcst.transfer(hist).predict(h=6)["LinearRegression"].iloc[-1])
+    expected = _transfer_oracle(fcst, df, 6)
     assert len(got) == len(expected) > 0
-    np.testing.assert_allclose(got["LinearRegression"], expected)
+    np.testing.assert_allclose(got["LinearRegression"], expected["LinearRegression"])
