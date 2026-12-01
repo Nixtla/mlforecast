@@ -2,7 +2,6 @@ __all__ = ["LightGBMCV"]
 
 
 import copy
-import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -21,7 +20,7 @@ from mlforecast.core import (
     TimeSeries,
 )
 from mlforecast.data_validation import _validate_no_null_times
-from mlforecast.utils import _resolve_num_threads
+from mlforecast.target_transforms import _BaseGroupedArrayTargetTransform
 from mlforecast._warnings import _warn
 
 
@@ -62,6 +61,13 @@ def _rmse(y_true, y_pred, ids, _dates, weight_series=None):
 
 
 _metric2fn = {"mape": _mape, "rmse": _rmse}
+
+
+def _set_num_threads(ts: TimeSeries, num_threads: int) -> None:
+    ts.num_threads = num_threads
+    for tfm in ts.target_transforms or []:
+        if isinstance(tfm, _BaseGroupedArrayTargetTransform):
+            tfm.set_num_threads(num_threads)
 
 
 def _update(bst, n):
@@ -154,7 +160,7 @@ class LightGBMCV:
         lags: Optional[Lags] = None,
         lag_transforms: Optional[LagTransforms] = None,
         date_features: Optional[Iterable[DateFeature]] = None,
-        num_threads: int = 1,
+        num_threads: int = -1,
         target_transforms: Optional[List[TargetTransform]] = None,
     ):
         """Create LightGBM CV object.
@@ -165,26 +171,21 @@ class LightGBMCV:
             lag_transforms (dict of int to list of functions, optional): Mapping of target lags to their transformations. Defaults to None.
             date_features (list of str, callable or CalendarFeature, optional): Features computed from the dates. Can be calendar features from `mlforecast.date_features` (listed by `mlforecast.date_features.available()`), date attributes of the dataframe backend or functions that will take the dates as input.
                 Defaults to None.
-            num_threads (int): Number of threads to use when computing the features. Use -1 to use all available CPU cores. Defaults to 1.
+            num_threads (int): Total number of threads to use. Use -1 to use all available CPU cores. Defaults to -1.
+                Up to `num_threads` windows are trained and predicted in parallel, and each window computes its features and trains
+                its LightGBM booster with `num_threads // parallel_windows` threads (at least 1), e.g. 8 threads and 2 windows give 4 threads per window.
             target_transforms (list of transformers, optional): Transformations that will be applied to the target before computing the features and restored after the forecasting step.
                 Defaults to None.
         """
-        num_threads = _resolve_num_threads(num_threads)
-        self.num_threads = num_threads
-        cpu_count = os.cpu_count()
-        if cpu_count is None:
-            num_cpus = 1
-        else:
-            num_cpus = cpu_count
-        self.bst_threads = max(num_cpus // num_threads, 1)
         self.ts = TimeSeries(
             freq=freq,
             lags=lags,
             lag_transforms=lag_transforms,
             date_features=date_features,
-            num_threads=self.bst_threads,
+            num_threads=num_threads,
             target_transforms=target_transforms,
         )
+        self.num_threads = self.ts.num_threads
 
     def __repr__(self):
         return (
@@ -192,8 +193,7 @@ class LightGBMCV:
             f"freq={self.ts.freq}, "
             f"lag_features={list(self.ts.transforms.keys())}, "
             f"date_features={self.ts.date_features}, "
-            f"num_threads={self.num_threads}, "
-            f"bst_threads={self.bst_threads})"
+            f"num_threads={self.num_threads})"
         )
 
     def setup(
@@ -280,6 +280,8 @@ class LightGBMCV:
         ):
             raise TypeError("`categorical_feature` must be a list of feature names.")
         self.categorical_feature = categorical_feature
+        self.window_threads = min(self.num_threads, n_windows)
+        self.bst_threads = max(self.num_threads // self.window_threads, 1)
         splits = backtest_splits(
             df,
             n_windows=n_windows,
@@ -304,6 +306,7 @@ class LightGBMCV:
                 weight_col=weight_col,
             )
             assert isinstance(prep, pd.DataFrame)
+            _set_num_threads(ts, self.bst_threads)
 
             if weight_col is not None:
                 current_weights = prep[weight_col].values
@@ -366,15 +369,15 @@ class LightGBMCV:
         after_predict_callback: Optional[Callable] = None,
         weight_col: Optional[str] = None,
     ):
-        with ThreadPoolExecutor(self.num_threads) as executor:
+        with ThreadPoolExecutor(self.window_threads) as executor:
             futures = []
             for ts, bst, valid in self.items:
-                _update(bst, num_iterations)
                 future = executor.submit(
-                    _predict,
+                    _update_and_predict,
                     ts=ts,
                     bst=bst,
                     valid=valid,
+                    n=num_iterations,
                     h=self.h,
                     before_predict_callback=before_predict_callback,
                     after_predict_callback=after_predict_callback,
@@ -389,7 +392,7 @@ class LightGBMCV:
                     preds["Booster"],
                     preds[self.id_col],
                     preds[self.time_col],
-                    weight_series=preds[weight_col].values,
+                    weight_series=preds[weight_col],
                 )
                 for preds in cv_preds
             ]
@@ -426,7 +429,7 @@ class LightGBMCV:
             (float): Weighted metric after training for num_iterations.
         """
         metric_values = np.empty(len(self.items))
-        if self.num_threads == 1:
+        if self.window_threads == 1:
             self._single_threaded_partial_fit(
                 metric_values,
                 num_iterations,
@@ -567,7 +570,7 @@ class LightGBMCV:
 
         self.cv_models_ = {f"Booster{i}": item[1] for i, item in enumerate(self.items)}
         if compute_cv_preds:
-            with ThreadPoolExecutor(self.num_threads) as executor:
+            with ThreadPoolExecutor(self.window_threads) as executor:
                 futures = []
                 for ts, bst, valid in self.items:
                     future = executor.submit(
@@ -584,6 +587,9 @@ class LightGBMCV:
                 self.cv_preds_ = pd.concat(
                     [f.result().assign(window=i) for i, f in enumerate(futures)]
                 )
+        # the final predict runs the boosters one after another
+        for bst in self.cv_models_.values():
+            bst.predict = partial(bst.predict.func, num_threads=self.num_threads)
         self.ts._fit(
             df, id_col, time_col, target_col, static_features, keep_last_n, weight_col
         )
