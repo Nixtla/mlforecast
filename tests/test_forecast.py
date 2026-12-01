@@ -1304,8 +1304,8 @@ def test_direct_forecasting_features_match_training_origin_row(
     lag_transforms = {1: [ExpandingMean()]}
     if pooled:
         lag_transforms[2] = [
-            RollingMean(3, partition_by=["unique_id", "promo"]),
-            ExpandingMean(partition_by=["promo"]),
+            RollingMean(3, bucket_by=["unique_id", "promo"]),
+            ExpandingMean(bucket_by=["promo"]),
         ]
     if engine == "polars":
         freq, date_features = "1d", ["weekday"]
