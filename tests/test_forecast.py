@@ -587,8 +587,9 @@ def test_recursive_forecast_fitted_values_on_demand_with_fitted_statics(as_numpy
     df = generate_daily_series(2, min_length=50, max_length=50)
     df["brand"] = df["unique_id"].cat.codes
     df["promo"] = (np.arange(len(df)) % 5 == 0).astype(int)
-    # dynamic before static, so the warm clone's own feature order would differ
-    df = df[["unique_id", "promo", "ds", "y", "brand"]]
+    # static before dynamic: fit orders features as frame order (brand, promo), but
+    # the warm clone joins statics after its own columns (promo, brand)
+    df = df[["unique_id", "brand", "ds", "y", "promo"]]
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
     fcst.fit(
         df,
