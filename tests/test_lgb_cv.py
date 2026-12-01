@@ -1,15 +1,18 @@
 import pickle
 import random
+import threading
 import numpy as np
 
 import pytest
 from sklearn.base import clone
 from datasetsforecast.m4 import M4, M4Info
+from joblib import cpu_count
 
 from mlforecast import MLForecast
 from mlforecast.lag_transforms import RollingMean, SeasonalRollingMean
+import mlforecast.lgb_cv
 from mlforecast.lgb_cv import LightGBMCV
-from mlforecast.target_transforms import Differences
+from mlforecast.target_transforms import Differences, LocalStandardScaler
 from mlforecast.utils import generate_daily_series, generate_prices_for_series
 
 
@@ -150,48 +153,77 @@ def test_lightgbmcv_custom_metric(m4_data):
     )
 
 
-def test_lightgbmcv_num_threads_minus_one():
-    """Test that LightGBMCV correctly handles num_threads=-1."""
-    from joblib import cpu_count
+def _tiny_series():
+    return generate_daily_series(5, min_length=50, max_length=100, equal_ends=True)
 
-    from mlforecast.utils import generate_daily_series
 
-    series = generate_daily_series(5, min_length=50, max_length=100, equal_ends=True)
+def test_lightgbmcv_default_num_threads():
+    assert LightGBMCV(freq="D").num_threads == cpu_count()
 
-    lgb_cv_multi = LightGBMCV(
-        freq='D',
+
+@pytest.mark.parametrize(
+    "num_threads, n_windows, window_threads, per_window",
+    [(1, 2, 1, 1), (2, 3, 2, 1), (4, 2, 2, 2), (8, 3, 3, 2)],
+)
+def test_lightgbmcv_thread_split(num_threads, n_windows, window_threads, per_window):
+    cv = LightGBMCV(
+        freq="D",
         lags=[1, 2, 3],
-        num_threads=-1,
+        num_threads=num_threads,
+        target_transforms=[LocalStandardScaler()],
     )
-    assert lgb_cv_multi.num_threads == cpu_count()
-    assert lgb_cv_multi.num_threads >= 1
+    cv.setup(_tiny_series(), n_windows=n_windows, h=7, params={"verbosity": -1})
+    assert cv.window_threads == window_threads
+    assert cv.bst_threads == per_window
+    for ts, bst, _ in cv.items:
+        assert ts.num_threads == per_window
+        assert ts.target_transforms[0].num_threads == per_window
+        assert bst.params["num_threads"] == per_window
+        assert bst.predict.keywords["num_threads"] == per_window
+    assert cv.ts.num_threads == num_threads
+    assert cv.ts.target_transforms[0].num_threads == num_threads
+    assert "num_threads" not in cv.params
 
-    # Verify it works in fit
-    lgb_cv_multi.fit(
-        series,
+
+def test_lightgbmcv_parallel_windows_same_result():
+    series = _tiny_series()
+    fit_kwargs = dict(
         n_windows=2,
         h=7,
         params={"verbosity": -1, "seed": 42},
         verbose_eval=False,
     )
-    assert lgb_cv_multi.best_iteration_ is not None
+    single = LightGBMCV(freq="D", lags=[1, 2, 3], num_threads=1)
+    single_hist = single.fit(series, **fit_kwargs)
+    multi = LightGBMCV(freq="D", lags=[1, 2, 3], num_threads=2)
+    multi_hist = multi.fit(series, **fit_kwargs)
+    assert multi.best_iteration_ == single.best_iteration_
+    np.testing.assert_allclose([m for _, m in multi_hist], [m for _, m in single_hist])
 
-    # Compare with num_threads=1 (same seed for reproducibility)
-    lgb_cv_single = LightGBMCV(
-        freq='D',
-        lags=[1, 2, 3],
-        num_threads=1,
-    )
-    lgb_cv_single.fit(
-        series,
-        n_windows=2,
-        h=7,
-        params={"verbosity": -1, "seed": 42},
-        verbose_eval=False,
-    )
-    assert lgb_cv_single.best_iteration_ is not None
-    # With same seed, best_iteration should be the same
-    assert lgb_cv_multi.best_iteration_ == lgb_cv_single.best_iteration_
+    def check_full_budget(df):
+        for bst in multi.cv_models_.values():
+            assert bst.predict.keywords["num_threads"] == 2
+        return df
+
+    multi.predict(7, before_predict_callback=check_full_budget)
+    # partial_fit runs the windows in parallel again after predict
+    for bst in multi.cv_models_.values():
+        assert bst.predict.keywords["num_threads"] == multi.bst_threads == 1
+
+
+def test_lightgbmcv_windows_train_in_parallel(monkeypatch):
+    # serial training would leave the first window waiting alone until the timeout
+    barrier = threading.Barrier(2, timeout=10)
+    update = mlforecast.lgb_cv._update
+
+    def synced_update(bst, n):
+        barrier.wait()
+        update(bst, n)
+
+    monkeypatch.setattr(mlforecast.lgb_cv, "_update", synced_update)
+    cv = LightGBMCV(freq="D", lags=[1, 2, 3], num_threads=2)
+    cv.setup(_tiny_series(), n_windows=2, h=7, params={"verbosity": -1})
+    cv.partial_fit(1)
 
 
 def _categories(bst, col):
