@@ -228,7 +228,7 @@ class LightGBMCV:
             weight_col (str, optional):Column containing sample weights. Higher weights increase the influence of those samples during fitting and evaluation.
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
-            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. Defaults to None (every column is a feature).
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
 
         Returns:
             (LightGBMCV): CV object with internal data structures for partial_fit.
@@ -512,7 +512,7 @@ class LightGBMCV:
             weight_col (str, optional): Column containing sample weights. Higher weights increase the influence of those samples during fitting and evaluation.
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
-            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. Defaults to None (every column is a feature).
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
 
         Returns:
             (list of tuple): List of (boosting rounds, metric value) tuples.

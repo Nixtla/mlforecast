@@ -82,6 +82,15 @@ class _BaseLagTransform(BaseEstimator):
     # warned at fit when the key has a dynamic column
     _dynamic_key_warning: Optional[str] = None
 
+    def __setstate__(self, state):
+        # partition_by was renamed to bucket_by, so the old value would be ignored
+        if "partition_by" in state:
+            _warn(
+                "This model was fitted with an earlier version of mlforecast and "
+                "isn't compatible with this release. Please refit it."
+            )
+        super().__setstate__(state)
+
     def _per_series_hint(self) -> str:
         """The transform to use instead of a key with the id and only statics."""
         if getattr(self, "min_samples", 0) is None:

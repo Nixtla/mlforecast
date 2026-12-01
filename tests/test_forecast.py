@@ -1,3 +1,4 @@
+import pickle
 import tempfile
 import warnings
 from itertools import product
@@ -2927,6 +2928,40 @@ def test_non_feature_cols_cross_validation(aux_cols_series):
     assert statics[0] not in cv_result.columns
     for models in fcst.cv_models_:
         assert statics[0] not in models["rec"].fit_feature_names_
+
+
+@pytest.mark.parametrize("dtype", ["str", "category", "polars"])
+def test_non_numeric_key_feature_warns(dtype):
+    series = generate_daily_series(4, min_length=20, max_length=20)
+    series["brand"] = np.where(series["unique_id"].cat.codes % 2 == 0, "A", "B")
+    freq = "D"
+    if dtype == "category":
+        series["brand"] = series["brand"].astype("category")
+    elif dtype == "polars":
+        series = pl.from_pandas(series.astype({"unique_id": str}))
+        freq = "1d"
+    fcst = MLForecast(
+        models=[],
+        freq=freq,
+        lag_transforms={1: [RollingMean(3, bucket_by=["brand"])]},
+    )
+    with pytest.warns(UserWarning, match=r"non_feature_cols=\['brand'\]"):
+        fcst.preprocess(series, static_features=["brand"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fcst.preprocess(series, static_features=["brand"], non_feature_cols=["brand"])
+
+
+def test_load_transform_with_partition_by_warns():
+    tfm = RollingMean(3, bucket_by=["brand"])
+    state = dict(tfm.__getstate__())
+    state["partition_by"] = state.pop("bucket_by")
+    old = RollingMean.__new__(RollingMean)
+    with pytest.warns(UserWarning, match="Please refit it"):
+        old.__setstate__(state)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pickle.loads(pickle.dumps(tfm))
 
 
 @pytest.mark.parametrize(

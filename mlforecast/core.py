@@ -1041,8 +1041,27 @@ class TimeSeries:
         self.features_order_ = [c for c in df.columns if c not in to_exclude] + [
             f for f in self.features if f not in df.columns
         ]
+        self._warn_non_numeric_key_features(df)
         self._build_pooled_states(df, sorted_df, ga)
         return self
+
+    def _warn_non_numeric_key_features(self, df: DataFrame) -> None:
+        features = set(self.features_order_)
+        key_features = [c for c in self._key_cols if c in features]
+        if not key_features:
+            return
+        schema = nw.from_native(df, eager_only=True).schema
+        non_numeric = [
+            c
+            for c in key_features
+            if not (schema[c].is_numeric() or schema[c] == nw.Boolean)
+        ]
+        if non_numeric:
+            _warn(
+                f"The bucket_by columns {non_numeric} aren't numeric and are passed "
+                "to the models as features. If they should only define the buckets, "
+                f"please use non_feature_cols={non_numeric}."
+            )
 
     def _validate_pooled_keys(self, static_cols: List[str]) -> None:
         """Checks on the pooled keys that need the id and the static columns."""
