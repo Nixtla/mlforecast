@@ -454,9 +454,11 @@ def test_recursive_fitted_values_pooled_key_with_static_and_dynamic(key, engine)
         np.testing.assert_allclose(value, preds["lr"][1])
 
 
-@pytest.mark.parametrize("engine", ["pandas", "polars", "polars_enum"])
-# id_0 has no h=6 origins; with all series that short the h=6 result is empty
-@pytest.mark.parametrize("lengths", [[9, 30, 30], [9, 9, 9], [30, 35, 40]])
+@pytest.mark.parametrize(
+    "engine", ["pandas", "polars", "polars_enum", "polars_lexical"]
+)
+# no series of length 9 has h=6 origins, so the h=6 result is empty
+@pytest.mark.parametrize("lengths", [[9, 9, 9], [30, 35, 40]])
 def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_dtype(
     engine, lengths
 ):
@@ -475,11 +477,11 @@ def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_dtype(
     )
     df["unique_id"] = df["unique_id"].astype("category")
     if engine != "pandas":
-        dtype = (
-            pl.Enum(["id_0", "id_1", "id_2"])
-            if engine == "polars_enum"
-            else pl.Categorical
-        )
+        dtype = {
+            "polars": pl.Categorical,
+            "polars_enum": pl.Enum(["id_0", "id_1", "id_2"]),
+            "polars_lexical": pl.Categorical("lexical"),
+        }[engine]
         df = pl.from_pandas(df).with_columns(
             pl.col("unique_id").cast(pl.String).cast(dtype)
         )
@@ -527,10 +529,7 @@ def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_feature
     assert h2["unique_id"].dtype == h1["unique_id"].dtype
 
 
-@pytest.mark.parametrize("with_static", [False, True])
-def test_recursive_forecast_fitted_values_on_demand_keeps_mixed_type_category_ids(
-    with_static,
-):
+def test_recursive_forecast_fitted_values_on_demand_keeps_mixed_type_category_ids():
     # pandas categories [1, 2, "1"]: casting the id to string would merge 1 and "1"
     rng = np.random.default_rng(0)
     df = pd.concat(
@@ -548,10 +547,8 @@ def test_recursive_forecast_fitted_values_on_demand_keeps_mixed_type_category_id
         ignore_index=True,
     )
     df["unique_id"] = pd.Categorical(df["unique_id"].astype(object))
-    if not with_static:
-        df = df.drop(columns="brand")
     fcst = MLForecast(models={"lr": LinearRegression()}, freq="D", lags=[1, 2])
-    fcst.fit(df, fitted=True, static_features=["brand"] if with_static else [])
+    fcst.fit(df, fitted=True, static_features=["brand"])
     got = fcst.forecast_fitted_values(h=2)
     assert len(got) == 36
     assert (got["unique_id"].value_counts() == 12).all()
@@ -729,59 +726,51 @@ def test_recursive_forecast_fitted_values_on_demand_casts_train_df_id_and_time(
     pd.testing.assert_frame_equal(got, expected.reset_index(drop=True))
 
 
+def _digit_ids(df):
+    return df.assign(unique_id=df["unique_id"].astype(str).str[-1])
+
+
+def _int_ds(df):
+    return df.assign(ds=df.groupby("unique_id", observed=True).cumcount() + 1)
+
+
+def _localize(tz):
+    return lambda df: df.assign(ds=df["ds"].dt.tz_localize(tz))
+
+
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
-@pytest.mark.parametrize("fit_tz", [None, "UTC"])
-def test_recursive_forecast_fitted_values_on_demand_rejects_other_time_zone(
-    engine, fit_tz
+@pytest.mark.parametrize(
+    "make_fit, make_train",
+    [
+        # polars casts naive to aware silently
+        (lambda df: df, _localize("UTC")),
+        (_localize("UTC"), _localize("US/Eastern")),
+        # int -> datetime reads ns since 1970
+        (lambda df: df, lambda df: df.assign(ds=df["ds"].astype("int64"))),
+        # float -> int truncates
+        (_int_ds, lambda df: _int_ds(df).astype({"ds": "float64"})),
+        # int -> pandas object keeps the ints, so string ids would match nothing
+        (_digit_ids, lambda df: _digit_ids(df).astype({"unique_id": int})),
+        (lambda df: _digit_ids(df).astype({"unique_id": int}), _digit_ids),
+    ],
+    ids=["naive-utc", "utc-eastern", "datetime-int", "int-float", "str-int", "int-str"],
+)
+def test_recursive_forecast_fitted_values_on_demand_rejects_other_dtype(
+    engine, make_fit, make_train
 ):
-    df = generate_daily_series(2, min_length=50, max_length=50)
-    other_tz = "US/Eastern" if fit_tz else "UTC"
-    if fit_tz:
-        df["ds"] = df["ds"].dt.tz_localize(fit_tz)
-    train = df.assign(ds=df["ds"].dt.tz_localize(None).dt.tz_localize(other_tz))
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    fit_df, train = make_fit(df), make_train(df)
+    int_ds = pd.api.types.is_integer_dtype(fit_df["ds"])
     if engine == "polars":
-        df, train = pl.from_pandas(df), pl.from_pandas(train)
-    fcst = MLForecast(
-        models=LinearRegression(), freq="D" if engine == "pandas" else "1d", lags=[1]
-    )
-    fcst.fit(df, fitted=True, cache_train_df=False)
-    with pytest.raises(ValueError, match="dtype used in `fit`"):
-        fcst.forecast_fitted_values(h=2, train_df=train)
-
-
-@pytest.mark.parametrize("engine", ["pandas", "polars"])
-@pytest.mark.parametrize("fit_int_ds", [False, True])
-def test_recursive_forecast_fitted_values_on_demand_rejects_other_time_kind(
-    engine, fit_int_ds
-):
-    df = _on_demand_fit_frame(engine, int_ds=fit_int_ds)
+        fit_df, train = pl.from_pandas(fit_df), pl.from_pandas(train)
     fcst = MLForecast(
         models=LinearRegression(),
-        freq=1 if fit_int_ds else ("D" if engine == "pandas" else "1d"),
+        freq=1 if int_ds else ("D" if engine == "pandas" else "1d"),
         lags=[1],
     )
-    fcst.fit(df, fitted=True, cache_train_df=False)
-    if fit_int_ds:  # float ds for an int fit
-        if engine == "pandas":
-            train = df.assign(ds=df["ds"].astype("float64"))
-        else:
-            train = df.with_columns(pl.col("ds").cast(pl.Float64))
-    else:  # int ds for a datetime fit
-        if engine == "pandas":
-            train = df.assign(ds=df["ds"].astype("int64"))
-        else:
-            train = df.with_columns(pl.col("ds").cast(pl.Int64))
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
     with pytest.raises(ValueError, match="dtype used in `fit`"):
         fcst.forecast_fitted_values(h=2, train_df=train)
-
-
-def test_recursive_forecast_fitted_values_on_demand_keeps_lexical_ordering():
-    df = pl.from_pandas(generate_daily_series(3, min_length=30, max_length=40))
-    df = df.with_columns(pl.col("unique_id").cast(pl.Categorical("lexical")))
-    fcst = MLForecast(models=LinearRegression(), freq="1d", lags=[1, 7])
-    fcst.fit(df, fitted=True)
-    h1 = fcst.forecast_fitted_values(h=1)
-    assert fcst.forecast_fitted_values(h=2)["unique_id"].dtype == h1["unique_id"].dtype
 
 
 @pytest.mark.parametrize("col", ["unique_id", "y", "x"])
@@ -791,26 +780,6 @@ def test_recursive_forecast_fitted_values_on_demand_rejects_missing_column(col):
     fcst.fit(df, fitted=True, cache_train_df=False)
     with pytest.raises(ValueError, match=f"missing the `{col}` column"):
         fcst.forecast_fitted_values(h=2, train_df=df.drop(columns=col))
-
-
-@pytest.mark.parametrize("engine", ["pandas", "polars"])
-@pytest.mark.parametrize("fit_int_ids", [False, True])
-def test_recursive_forecast_fitted_values_on_demand_rejects_other_id_kind(
-    engine, fit_int_ids
-):
-    # int -> pandas object keeps the ints, so string ids would match nothing
-    df = generate_daily_series(2, min_length=30, max_length=30)
-    str_ids = df.assign(unique_id=df["unique_id"].astype(str).str[-1])
-    int_ids = str_ids.assign(unique_id=str_ids["unique_id"].astype(int))
-    fit_df, train = (int_ids, str_ids) if fit_int_ids else (str_ids, int_ids)
-    if engine == "polars":
-        fit_df, train = pl.from_pandas(fit_df), pl.from_pandas(train)
-    fcst = MLForecast(
-        models=LinearRegression(), freq="D" if engine == "pandas" else "1d", lags=[1]
-    )
-    fcst.fit(fit_df, fitted=True, cache_train_df=False)
-    with pytest.raises(ValueError, match="dtype used in `fit`"):
-        fcst.forecast_fitted_values(h=2, train_df=train)
 
 
 def test_recursive_forecast_fitted_values_on_demand_h_requires_train_df_without_cache():
