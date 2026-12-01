@@ -199,8 +199,16 @@ def test_lightgbmcv_parallel_windows_same_result():
     multi_hist = multi.fit(series, **fit_kwargs)
     assert multi.best_iteration_ == single.best_iteration_
     np.testing.assert_allclose([m for _, m in multi_hist], [m for _, m in single_hist])
+
+    def check_full_budget(df):
+        for bst in multi.cv_models_.values():
+            assert bst.predict.keywords["num_threads"] == 2
+        return df
+
+    multi.predict(7, before_predict_callback=check_full_budget)
+    # partial_fit runs the windows in parallel again after predict
     for bst in multi.cv_models_.values():
-        assert bst.predict.keywords["num_threads"] == 2
+        assert bst.predict.keywords["num_threads"] == multi.bst_threads == 1
 
 
 def test_lightgbmcv_windows_train_in_parallel(monkeypatch):

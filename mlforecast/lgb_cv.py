@@ -588,9 +588,6 @@ class LightGBMCV:
                 self.cv_preds_ = pd.concat(
                     [f.result().assign(window=i) for i, f in enumerate(futures)]
                 )
-        # the final predict runs the boosters one after another
-        for bst in self.cv_models_.values():
-            bst.predict = partial(bst.predict.func, num_threads=self.num_threads)
         self.ts._fit(
             df, id_col, time_col, target_col, static_features, keep_last_n, weight_col
         )
@@ -619,10 +616,19 @@ class LightGBMCV:
         Returns:
             (pd.DataFrame): Predictions for each serie and timestep, with one column per window.
         """
-        return self.ts.predict(
-            self.cv_models_,
-            horizon=h,
-            before_predict_callback=before_predict_callback,
-            after_predict_callback=after_predict_callback,
-            X_df=X_df,
-        )
+        # the boosters run one after another here, so each can use the full budget
+        self._bind_predict_threads(self.num_threads)
+        try:
+            return self.ts.predict(
+                self.cv_models_,
+                horizon=h,
+                before_predict_callback=before_predict_callback,
+                after_predict_callback=after_predict_callback,
+                X_df=X_df,
+            )
+        finally:
+            self._bind_predict_threads(self.bst_threads)
+
+    def _bind_predict_threads(self, num_threads: int) -> None:
+        for bst in self.cv_models_.values():
+            bst.predict = partial(bst.predict.func, num_threads=num_threads)
