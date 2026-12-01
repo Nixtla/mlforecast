@@ -75,36 +75,22 @@ def _update(bst, n):
         bst.update()
 
 
-def _predict(
-    ts, bst, valid, h, before_predict_callback, after_predict_callback, weight_col
-):
-    static = ts.static_features_.columns.drop(ts.id_col).tolist()
-    dynamic = valid.columns.drop(
-        static + [ts.id_col, ts.time_col, ts.target_col, weight_col], errors="ignore"
-    )  # drops weight_col if present amongst other cols
-    if not dynamic.empty:
-        X_df = valid.drop(
-            columns=static + [ts.target_col, weight_col], errors="ignore"
-        )  # drops weight_col if present amongst other cols)
-    else:
-        X_df = None
+def _predict(ts, bst, valid, h, before_predict_callback, after_predict_callback):
     preds = ts.predict(
         {"Booster": bst},
         horizon=h,
         before_predict_callback=before_predict_callback,
         after_predict_callback=after_predict_callback,
-        X_df=X_df,
+        X_df=ts._future_inputs(valid),
     )
     return valid.merge(preds, on=[ts.id_col, ts.time_col], how="left")
 
 
 def _update_and_predict(
-    ts, bst, valid, n, h, before_predict_callback, after_predict_callback, weight_col
+    ts, bst, valid, n, h, before_predict_callback, after_predict_callback
 ):
     _update(bst, n)
-    return _predict(
-        ts, bst, valid, h, before_predict_callback, after_predict_callback, weight_col
-    )
+    return _predict(ts, bst, valid, h, before_predict_callback, after_predict_callback)
 
 
 CVResult = Tuple[int, float]
@@ -215,6 +201,8 @@ class LightGBMCV:
         input_size: Optional[int] = None,
         weight_col: Optional[str] = None,
         categorical_feature: Optional[List[str]] = None,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ):
         """Initialize internal data structures to iteratively train the boosters. Use this before calling partial_fit.
 
@@ -228,10 +216,10 @@ class LightGBMCV:
             step_size (int, optional): Step size between each cross validation window. If None it will be equal to `h`.
                 Defaults to None.
             params (dict, optional): Parameters to be passed to the LightGBM Boosters. Defaults to None.
-            static_features (list of str, optional): Names of the features that are constant for each serie and will be repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
                 Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
-            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/partition_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
+            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
                 Defaults to None.
             weights (sequence of float, optional): Weights to multiply the metric of each window. If None, all windows have the same weight.
                 Defaults to None.
@@ -241,6 +229,7 @@ class LightGBMCV:
             weight_col (str, optional):Column containing sample weights. Higher weights increase the influence of those samples during fitting and evaluation.
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
 
         Returns:
             (LightGBMCV): CV object with internal data structures for partial_fit.
@@ -305,6 +294,7 @@ class LightGBMCV:
                 dropna=dropna,
                 keep_last_n=keep_last_n,
                 weight_col=weight_col,
+                non_feature_cols=non_feature_cols,
             )
             assert isinstance(prep, pd.DataFrame)
             _set_num_threads(ts, self.bst_threads)
@@ -344,7 +334,6 @@ class LightGBMCV:
                 h=self.h,
                 before_predict_callback=before_predict_callback,
                 after_predict_callback=after_predict_callback,
-                weight_col=weight_col,
             )
             if weight_col is not None:
                 metric_values[j] = self.metric_fn(
@@ -382,7 +371,6 @@ class LightGBMCV:
                     h=self.h,
                     before_predict_callback=before_predict_callback,
                     after_predict_callback=after_predict_callback,
-                    weight_col=weight_col,
                 )
                 futures.append(future)
             cv_preds = [f.result() for f in futures]
@@ -488,6 +476,8 @@ class LightGBMCV:
         input_size: Optional[int] = None,
         weight_col: Optional[str] = None,
         categorical_feature: Optional[List[str]] = None,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> List[CVResult]:
         """Train boosters simultaneously and assess their performance on the complete forecasting window.
 
@@ -502,10 +492,10 @@ class LightGBMCV:
                 Defaults to None.
             num_iterations (int): Maximum number of boosting iterations to run. Defaults to 100.
             params (dict, optional): Parameters to be passed to the LightGBM Boosters. Defaults to None.
-            static_features (list of str, optional): Names of the features that are constant for each serie and will be repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
                 Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
-            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/partition_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
+            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
                 Defaults to None.
             eval_every (int): Number of boosting iterations to train before evaluating on the whole forecast window. Defaults to 10.
             weights (sequence of float, optional): Weights to multiply the metric of each window. If None, all windows have the same weight.
@@ -526,6 +516,7 @@ class LightGBMCV:
             weight_col (str, optional): Column containing sample weights. Higher weights increase the influence of those samples during fitting and evaluation.
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
 
         Returns:
             (list of tuple): List of (boosting rounds, metric value) tuples.
@@ -547,6 +538,7 @@ class LightGBMCV:
             metric=metric,
             weight_col=weight_col,
             categorical_feature=categorical_feature,
+            non_feature_cols=non_feature_cols,
         )
         hist = []
         for i in range(0, num_iterations, eval_every):
@@ -582,14 +574,20 @@ class LightGBMCV:
                         h=self.h,
                         before_predict_callback=before_predict_callback,
                         after_predict_callback=after_predict_callback,
-                        weight_col=weight_col,
                     )
                     futures.append(future)
                 self.cv_preds_ = pd.concat(
                     [f.result().assign(window=i) for i, f in enumerate(futures)]
                 )
         self.ts._fit(
-            df, id_col, time_col, target_col, static_features, keep_last_n, weight_col
+            df,
+            id_col=id_col,
+            time_col=time_col,
+            target_col=target_col,
+            static_features=static_features,
+            keep_last_n=keep_last_n,
+            weight_col=weight_col,
+            non_feature_cols=non_feature_cols,
         )
         return hist
 
