@@ -1182,19 +1182,21 @@ class MLForecast:
         dynamic = [c for c in train.columns if c not in exclude]
         model_names = list(self.models_.keys())
         statics_ = nw.from_native(self.ts.static_features_, eager_only=True)
-        work = train
+        work = keys = train
         if train.implementation.is_polars() and isinstance(
             train.schema[id_col], (nw.Categorical, nw.Enum)
         ):
-            # the clone doesn't need the categorical id and the output is
-            # gathered from `train`, so skip a polars re-encoding (and its
-            # remapping warning) per update and join. pandas categories can mix
-            # types (1 and "1"), which a string cast would merge.
-            work = train.with_columns(nw.col(id_col).cast(nw.String))
-            statics_ = statics_.with_columns(nw.col(id_col).cast(nw.String))
+            # the output is gathered from `train`, so skip a polars re-encoding
+            # (and its remapping warning) per join, and per update unless the
+            # models use the categorical id. pandas categories can mix types
+            # (1 and "1"), which a string cast would merge.
+            keys = train.with_columns(nw.col(id_col).cast(nw.String))
             one_step = one_step.with_columns(nw.col(id_col).cast(nw.String))
+            if id_col not in self.ts.features_order_:
+                work = keys
+                statics_ = statics_.with_columns(nw.col(id_col).cast(nw.String))
         # rows whose (id, time) has a one-step fitted value
-        valid_rows = work.join(
+        valid_rows = keys.join(
             one_step.select(id_col, time_col), on=[id_col, time_col], how="semi"
         )[row_col].to_numpy()
         is_valid = np.zeros(train.shape[0], dtype=bool)

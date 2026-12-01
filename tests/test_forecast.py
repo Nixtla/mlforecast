@@ -12,7 +12,7 @@ import pytest
 import utilsforecast.processing as ufp
 import xgboost as xgb
 from sklearn import set_config
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
@@ -502,6 +502,29 @@ def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_dtype(
     else:
         # concat raises StringCacheMismatchError if the categories diverge
         assert pl.concat([h1, h6.select(h1.columns)]).height == len(h1) + len(h6)
+
+
+class _CategoricalIdRegressor(BaseEstimator, RegressorMixin):
+    # fails if the polars id feature doesn't reach predict as a categorical
+    def fit(self, X, y):
+        self.model_ = LinearRegression().fit(X.drop("unique_id"), y)
+        return self
+
+    def predict(self, X):
+        assert X["unique_id"].dtype == pl.Categorical
+        return self.model_.predict(X.drop("unique_id"))
+
+
+@pytest.mark.filterwarnings("ignore::polars.exceptions.CategoricalRemappingWarning")
+def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_feature():
+    df = generate_daily_series(2, min_length=30, max_length=30, engine="polars")
+    df = df.with_columns(pl.col("unique_id").cast(pl.String).cast(pl.Categorical))
+    fcst = MLForecast(models=_CategoricalIdRegressor(), freq="1d", lags=[1, 2])
+    fcst.fit(df, static_features=["unique_id"], fitted=True)
+    h1 = fcst.forecast_fitted_values(h=1)
+    h2 = fcst.forecast_fitted_values(h=2)
+    assert h2.height > 0
+    assert h2["unique_id"].dtype == h1["unique_id"].dtype
 
 
 @pytest.mark.parametrize("with_static", [False, True])
