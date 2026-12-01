@@ -621,7 +621,6 @@ cv = LightGBMCV(
         24: [RollingMean(window_size=48)],
     },
     date_features=[hour_index],
-    num_threads=2,
 )
 cv_hist = cv.fit(
     df,

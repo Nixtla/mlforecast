@@ -602,7 +602,6 @@ cv = LightGBMCV(
     lag_transforms={
         48: [ExponentiallyWeightedMean(alpha=0.3)],
     },
-    num_threads=1,
     target_transforms=[Differences([24])]
 )
 hist = cv.fit(
