@@ -436,6 +436,9 @@ def test_polars_categorical_update_new_series_keeps_statics_aligned():
             static_features=["brand"],
         )
         fcst.update(df.filter(pl.col("unique_id").cast(pl.String) == "b"))
+        if dtype == pl.Categorical:
+            # the bug's precondition: uids are not in statics' order
+            assert fcst.ts.uids.cast(pl.String).to_list() == ["a", "c", "b"]
         pairs = sorted(
             zip(
                 fcst.ts.uids.cast(pl.String).to_list(),

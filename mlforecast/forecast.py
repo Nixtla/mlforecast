@@ -1186,10 +1186,10 @@ class MLForecast:
         if train.implementation.is_polars() and isinstance(
             train.schema[id_col], (nw.Categorical, nw.Enum)
         ):
-            # the output is gathered from `train`, so skip a polars re-encoding
-            # (and its remapping warning) per join, and per update unless the
-            # models use the categorical id. pandas categories can mix types
-            # (1 and "1"), which a string cast would merge.
+            # cast to String for the semi-join always, and for the clone too
+            # unless the id is a model feature, to avoid polars re-encoding
+            # (and its remapping warning). Not for pandas: its categories can
+            # mix types (1 and "1"), which a string cast would merge.
             keys = train.with_columns(nw.col(id_col).cast(nw.String))
             one_step = one_step.with_columns(nw.col(id_col).cast(nw.String))
             if id_col not in self.ts.features_order_:

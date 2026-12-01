@@ -2416,13 +2416,14 @@ class TimeSeries:
                     statics = self.static_features_.with_columns(
                         pl.col(self.id_col).cast(pl.String)
                     )
+                    pos = nw.generate_temporary_column_name(8, statics.columns)
                     self.static_features_ = (
                         self.uids.cast(pl.String)
                         .to_frame(self.id_col)
-                        .with_row_index("_pos")
+                        .with_row_index(pos)
                         .join(statics, on=self.id_col, how="left")
-                        .sort("_pos")
-                        .drop("_pos")
+                        .sort(pos)
+                        .drop(pos)
                         .with_columns(self.uids.alias(self.id_col))
                     )
                 else:
