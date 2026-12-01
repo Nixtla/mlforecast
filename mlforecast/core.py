@@ -1120,8 +1120,7 @@ class TimeSeries:
         # rather than from series lengths, so a gap inside a series leaves an
         # empty cell instead of shifting every later row by one.
         times = np.asarray(sorted_df[time_col].to_numpy())
-        _, row_ord = np.unique(times, return_inverse=True)
-        row_ord = row_ord.astype(np.int64, copy=False).ravel()
+        row_ord = pd.factorize(times, sort=True)[0].astype(np.int64, copy=False)
         n_ordinals = int(row_ord.max()) + 1
         statics = self.static_features_
         row_cols = [

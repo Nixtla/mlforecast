@@ -58,6 +58,20 @@ def _encode_value(v: Any) -> str:
     return str(int(v)) if integral else str(v)
 
 
+def _unique_codes(codes: np.ndarray, size: int) -> Tuple[np.ndarray, np.ndarray]:
+    """``np.unique(codes, return_inverse=True)`` for non-negative ints below ``size``.
+
+    A presence table replaces the sort when it isn't much larger than the input.
+    """
+    if size > 4 * codes.size:
+        uniques, inv = np.unique(codes, return_inverse=True)
+        return uniques, inv.ravel().astype(np.int64, copy=False)
+    present = np.zeros(size, dtype=bool)
+    present[codes] = True
+    rank = np.cumsum(present, dtype=np.int64) - 1
+    return np.flatnonzero(present), rank[codes]
+
+
 def _factorize_column(values: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Codes and encoded distinct values of one key column.
 
@@ -132,13 +146,14 @@ def factorize(arrays: Sequence[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
         col_codes, enc = _factorize_column(arr)
         codes.append(col_codes)
         encoded.append(enc)
-    combined = codes[0]
+    combined, n_combined = codes[0], len(encoded[0])
     for col_codes, enc in zip(codes[1:], encoded[1:]):
         # re-compressed every step so the radix product cannot overflow int64
-        combined = np.unique(combined * len(enc) + col_codes, return_inverse=True)[1]
-        combined = combined.ravel().astype(np.int64, copy=False)
-    combo_uniques, combo_ids = np.unique(combined, return_inverse=True)
-    combo_ids = combo_ids.ravel()
+        uniq, combined = _unique_codes(
+            combined * len(enc) + col_codes, n_combined * len(enc)
+        )
+        n_combined = len(uniq)
+    combo_uniques, combo_ids = _unique_codes(combined, n_combined)
     # one representative row per surviving combination, taken in reverse so the
     # earliest row wins -- any row of the combination encodes the same
     first = np.zeros(len(combo_uniques), dtype=np.int64)
@@ -191,9 +206,8 @@ class _CellStore:
         self.n_buckets = n_buckets
         self.width = width
         flat = bucket_id.astype(np.int64) * width + ordinal
-        keys, cell = np.unique(flat, return_inverse=True)
+        keys, self.cell_of_row = _unique_codes(flat, n_buckets * width)
         self.keys = keys
-        self.cell_of_row = cell.ravel().astype(np.int64, copy=False)
         self.bucket = keys // width
         self.ordinal = keys - self.bucket * width
         n = keys.size
