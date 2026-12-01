@@ -172,8 +172,9 @@ class LightGBMCV:
             date_features (list of str, callable or CalendarFeature, optional): Features computed from the dates. Can be calendar features from `mlforecast.date_features` (listed by `mlforecast.date_features.available()`), date attributes of the dataframe backend or functions that will take the dates as input.
                 Defaults to None.
             num_threads (int): Total number of threads to use. Use -1 to use all available CPU cores. Defaults to -1.
-                Up to `num_threads` windows are trained and predicted in parallel, and each window computes its features and trains
-                its LightGBM booster with `num_threads // parallel_windows` threads (at least 1), e.g. 8 threads and 2 windows give 4 threads per window.
+                The windows are preprocessed one at a time with all `num_threads`. Then up to `num_threads` windows are trained and predicted
+                in parallel, and each window updates its features and trains its LightGBM booster with `num_threads // parallel_windows` threads
+                (at least 1), e.g. 8 threads and 2 windows give 4 threads per window.
             target_transforms (list of transformers, optional): Transformations that will be applied to the target before computing the features and restored after the forecasting step.
                 Defaults to None.
         """

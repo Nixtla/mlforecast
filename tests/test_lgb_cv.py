@@ -1,5 +1,6 @@
 import pickle
 import random
+import threading
 import numpy as np
 
 import pytest
@@ -9,6 +10,7 @@ from joblib import cpu_count
 
 from mlforecast import MLForecast
 from mlforecast.lag_transforms import RollingMean, SeasonalRollingMean
+import mlforecast.lgb_cv
 from mlforecast.lgb_cv import LightGBMCV
 from mlforecast.target_transforms import Differences, LocalStandardScaler
 from mlforecast.utils import generate_daily_series, generate_prices_for_series
@@ -199,6 +201,21 @@ def test_lightgbmcv_parallel_windows_same_result():
     np.testing.assert_allclose([m for _, m in multi_hist], [m for _, m in single_hist])
     for bst in multi.cv_models_.values():
         assert bst.predict.keywords["num_threads"] == 2
+
+
+def test_lightgbmcv_windows_train_in_parallel(monkeypatch):
+    # serial training would leave the first window waiting alone until the timeout
+    barrier = threading.Barrier(2, timeout=10)
+    update = mlforecast.lgb_cv._update
+
+    def synced_update(bst, n):
+        barrier.wait()
+        update(bst, n)
+
+    monkeypatch.setattr(mlforecast.lgb_cv, "_update", synced_update)
+    cv = LightGBMCV(freq="D", lags=[1, 2, 3], num_threads=2)
+    cv.setup(_tiny_series(), n_windows=2, h=7, params={"verbosity": -1})
+    cv.partial_fit(1)
 
 
 def _categories(bst, col):
