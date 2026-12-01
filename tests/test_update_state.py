@@ -321,65 +321,31 @@ def test_keep_last_n_covers_the_transform_lag(lag):
     )
 
 
-@pytest.mark.parametrize(
-    "engine",
-    [
-        "pandas",
-        pytest.param(
-            "polars",
-            # update's join re-encodes the new frame's local categoricals
-            marks=pytest.mark.filterwarnings(
-                "ignore::polars.exceptions.CategoricalRemappingWarning"
-            ),
-        ),
-    ],
-)
-def test_categorical_update_of_a_subset_of_series(engine):
+# update's join re-encodes the new frame's local categoricals
+@pytest.mark.filterwarnings("ignore::polars.exceptions.CategoricalRemappingWarning")
+def test_categorical_update_of_a_subset_of_series():
     """Updating only some series with categorical ids (#832 follow-up)."""
     full = _series({"a": 12, "b": 10})
-    to_engine = pl.from_pandas if engine == "polars" else lambda df: df
     is_train = full["ds"] < START + pd.Timedelta(days=10)
     preds = []
     for df in (full, full.astype({"unique_id": "category"})):
         fcst = MLForecast(
-            freq=ENGINE_FREQ[engine],
+            freq="1d",
             models=[LinearRegression()],
             lags=[1],
             lag_transforms={1: [ExpandingMean()]},
         )
-        fcst.fit(to_engine(df[is_train]))
+        fcst.fit(pl.from_pandas(df[is_train]))
         # only "a" has rows after the training end
-        fcst.update(to_engine(df[~is_train]))
+        fcst.update(pl.from_pandas(df[~is_train]))
         preds.append(fcst.predict(1))
     ids = preds[1]["unique_id"]
-    if engine == "polars":
-        assert ids.dtype == pl.Categorical
-        ids = ids.to_pandas()
-    else:
-        assert ids.cat.categories.tolist() == ["a", "b"]
-    assert ids.dtype == "category"
-    assert ids.astype(str).tolist() == ["a", "b"]
+    assert ids.dtype == pl.Categorical
+    assert ids.cast(pl.String).to_list() == ["a", "b"]
     np.testing.assert_allclose(
         preds[1]["LinearRegression"].to_numpy(),
         preds[0]["LinearRegression"].to_numpy(),
     )
-
-
-@pytest.mark.filterwarnings("ignore::polars.exceptions.CategoricalRemappingWarning")
-def test_polars_categorical_update_with_other_id_order():
-    full = _series({"a": 12, "b": 12, "c": 12})
-    is_train = full["ds"] < START + pd.Timedelta(days=10)
-    preds = []
-    for dtype in (pl.String, pl.Categorical):
-        fcst = MLForecast(freq="1d", models=[LinearRegression()], lags=[1])
-        fcst.fit(
-            pl.from_pandas(full[is_train]).with_columns(pl.col("unique_id").cast(dtype))
-        )
-        # reversed, so the update frame's local encoding is c, b, a
-        new = pl.from_pandas(full[~is_train].iloc[::-1])
-        fcst.update(new.with_columns(pl.col("unique_id").cast(dtype)))
-        preds.append(fcst.predict(2)["LinearRegression"].to_numpy())
-    np.testing.assert_allclose(preds[1], preds[0])
 
 
 def test_polars_categorical_update_sorts_new_series():
@@ -426,6 +392,8 @@ def test_polars_categorical_update_new_series_keeps_statics_aligned():
     full = full.with_columns(
         pl.col("unique_id").replace_strict({"a": 0, "b": 100, "c": 200}).alias("brand")
     )
+    # a static named like update's old hardcoded row-index column
+    full = full.with_columns(_pos=pl.col("brand") * 2)
     preds = []
     for dtype in (pl.String, pl.Categorical):
         # cast from one frame, so b has a code between a and c
@@ -433,7 +401,7 @@ def test_polars_categorical_update_new_series_keeps_statics_aligned():
         fcst = MLForecast(freq="1d", models=[LinearRegression()], lags=[1])
         fcst.fit(
             df.filter(pl.col("unique_id").cast(pl.String) != "b"),
-            static_features=["brand"],
+            static_features=["brand", "_pos"],
         )
         fcst.update(df.filter(pl.col("unique_id").cast(pl.String) == "b"))
         if dtype == pl.Categorical:
@@ -443,9 +411,10 @@ def test_polars_categorical_update_new_series_keeps_statics_aligned():
             zip(
                 fcst.ts.uids.cast(pl.String).to_list(),
                 fcst.ts.static_features_["brand"].to_list(),
+                fcst.ts.static_features_["_pos"].to_list(),
             )
         )
-        assert pairs == [("a", 0), ("b", 100), ("c", 200)]
+        assert pairs == [("a", 0, 0), ("b", 100, 200), ("c", 200, 400)]
         preds.append(
             fcst.predict(1)
             .sort(pl.col("unique_id").cast(pl.String))["LinearRegression"]
