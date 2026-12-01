@@ -365,6 +365,7 @@ def _transfer_oracle(fcst, df, h, dynamic=()):
                     h=h, X_df=fut.to_native() if dynamic else None
                 )
                 rows.append(nw.from_native(preds, eager_only=True)[h - 1].select(cols))
+    assert rows, "oracle found no valid origins"
     return nw.concat(rows).sort("unique_id", "ds").to_pandas()
 
 
@@ -386,7 +387,9 @@ def _transfer_oracle(fcst, df, h, dynamic=()):
 # ["unique_id", "brand"] isn't a case: a static-only id key is rejected at fit
 # (each bucket would be a single series)
 @pytest.mark.parametrize(
-    "key", [["unique_id", "promo", "brand"], ["unique_id", "promo"]]
+    "key",
+    [["unique_id", "promo", "brand"], ["unique_id", "promo"]],
+    ids=["promo_brand", "promo"],
 )
 def test_recursive_fitted_values_skip_origins_with_nan_steps(key, engine, h):
     # issue #832: with promo in the key, promo rows 5 and 10 have no one-step
@@ -411,7 +414,6 @@ def test_recursive_fitted_values_skip_origins_with_nan_steps(key, engine, h):
     s1 = _to_832_engine(df[df["unique_id"] == "s1"], engine)
     expected = _transfer_oracle(fcst, s1, h, dynamic=["promo"])
     got = fitted[fitted["unique_id"].astype(str) == "s1"]
-    assert len(expected) > 0
     assert got["ds"].tolist() == expected["ds"].tolist()
     np.testing.assert_allclose(got["lr"], expected["lr"])
 
@@ -420,7 +422,9 @@ def test_recursive_fitted_values_skip_origins_with_nan_steps(key, engine, h):
     "engine", ["pandas", "polars", "polars_enum", "polars_lexical"]
 )
 # no series of length 9 has h=6 origins, so the h=6 result is empty
-@pytest.mark.parametrize("lengths", [[9, 9, 9], [30, 35, 40]])
+@pytest.mark.parametrize(
+    "lengths", [[9, 9, 9], [30, 35, 40]], ids=["all_short", "long"]
+)
 def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_dtype(
     engine, lengths
 ):
@@ -3340,5 +3344,6 @@ def test_recursive_forecast_fitted_values_on_demand_series_shorter_than_h():
     got = fcst.forecast_fitted_values(h=6)
     assert "id_short" not in set(got["unique_id"].astype(str))
     expected = _transfer_oracle(fcst, df, 6)
-    assert len(got) == len(expected) > 0
+    assert len(got) == len(expected)
+    assert got["ds"].tolist() == expected["ds"].tolist()
     np.testing.assert_allclose(got["LinearRegression"], expected["LinearRegression"])

@@ -415,6 +415,7 @@ def test_polars_categorical_update_new_series_keeps_statics_aligned():
             )
         )
         assert pairs == [("a", 0, 0), ("b", 100, 200), ("c", 200, 400)]
+        assert fcst.ts.static_features_["unique_id"].dtype == fcst.ts.uids.dtype
         preds.append(
             fcst.predict(1)
             .sort(pl.col("unique_id").cast(pl.String))["LinearRegression"]
