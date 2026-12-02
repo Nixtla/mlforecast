@@ -13,7 +13,7 @@ import narwhals as nw
 import numpy as np
 import pandas as pd
 from utilsforecast.compat import DFType
-from utilsforecast.processing import _sorted_run_starts, is_none, offset_times
+from utilsforecast.processing import is_none, offset_times
 
 
 def _index_to_series(x):
@@ -87,6 +87,18 @@ def validate_update_start_dates(
     if bad.shape[0] > 0:
         return (True, bad_native)
     return (False, bad_native)
+
+
+# copy of utilsforecast.processing._sorted_run_starts (unreleased as of 0.2.17)
+def _sorted_run_starts(
+    id_changed: np.ndarray, times: np.ndarray
+) -> Optional[np.ndarray]:
+    starts = np.flatnonzero(np.append(True, id_changed))
+    if 2 * starts.size > times.size:
+        return None
+    if not ((times[1:] > times[:-1]) | id_changed).all():
+        return None
+    return starts
 
 
 def _sorted_pandas_continuity(
