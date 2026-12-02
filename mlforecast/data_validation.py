@@ -13,7 +13,7 @@ import narwhals as nw
 import numpy as np
 import pandas as pd
 from utilsforecast.compat import DFType
-from utilsforecast.processing import is_none, offset_times
+from utilsforecast.processing import _sorted_run_starts, is_none, offset_times
 
 
 def _index_to_series(x):
@@ -98,8 +98,8 @@ def _sorted_pandas_continuity(
     """`validate_continuity` for a pandas frame already sorted by id and time.
 
     One linear pass instead of a group_by with ``n_unique``. Returns None when the
-    rows aren't sorted, the ids have nulls or the dtypes aren't handled, to use
-    the general path.
+    rows aren't sorted, have duplicate times or null ids, or the dtypes aren't
+    handled, to use the general path.
     """
     ids = df[id_col]
     times = df[time_col]
@@ -117,23 +117,21 @@ def _sorted_pandas_continuity(
         id_vals = ids.cat.codes.to_numpy()
     else:
         id_vals = ids.to_numpy()
-    # runs averaging under two rows mean unsorted data; a prefix is checked first
-    # so that shuffled frames bail before comparing every id
-    for n in (min(t.size, 4096), t.size):
-        try:
-            same = np.asarray(id_vals[1:n] == id_vals[: n - 1], dtype=bool)
-        except TypeError:  # pd.NA has no truth value
+    try:
+        # comparing object arrays is slow, so reject shuffled frames on a prefix first
+        head = id_vals[:1000]
+        head_changed = np.asarray(head[1:] != head[:-1], dtype=bool)
+        if _sorted_run_starts(head_changed, t[:1000]) is None:
             return None
-        if 2 * (n - same.sum()) > n:
-            return None
-    starts = np.append(0, np.flatnonzero(~same) + 1)
-    step = t[1:] - t[:-1]
-    if (same & (step < 0)).any():
+        id_changed = np.asarray(id_vals[1:] != id_vals[:-1], dtype=bool)
+    except TypeError:  # pd.NA has no truth value
         return None
-    # sorted iff every id makes a single run. A null can't hide inside a run
-    # (NaN != NaN), so checking the run ids for nulls checks every row
+    starts = _sorted_run_starts(id_changed, t)
+    if starts is None:
+        return None
+    # NaN != NaN, so a null id can only show up as a run id
     run_ids = id_vals[starts]
-    if pd.unique(run_ids).size != starts.size:
+    if not pd.Index(run_ids).is_unique:
         return None
     if isinstance(ids.dtype, pd.CategoricalDtype):
         if (run_ids < 0).any():
@@ -142,24 +140,20 @@ def _sorted_pandas_continuity(
         return None
     ends = np.append(starts[1:], t.size) - 1
     n_steps = ends - starts
-    bad = np.zeros(starts.size, dtype=bool)
-    run_of_next_row = np.cumsum(~same)
-    bad[run_of_next_row[same & (step == 0)]] = True
     if unit is None:
-        expected_ok = t[starts] + n_steps * freq == t[ends]
+        ok = t[starts] + n_steps * freq == t[ends]
     else:
         offset = pd.tseries.frequencies.to_offset(freq)
         if isinstance(offset, pd.offsets.Tick):
             nanos = np.timedelta64(pd.Timedelta(offset))
             step_size = nanos.astype(f"m8[{unit}]").astype(np.int64)
-            expected_ok = t[starts] + n_steps * step_size == t[ends]
+            ok = t[starts] + n_steps * step_size == t[ends]
         else:
             first = times.iloc[starts].reset_index(drop=True)
             last = times.iloc[ends].reset_index(drop=True)
-            expected_ok = (offset_times(first, offset, n_steps) == last).to_numpy()
-    bad |= ~expected_ok
-    bad_df = ids.iloc[starts[bad]].reset_index(drop=True).to_frame()
-    return bool(bad.any()), bad_df
+            ok = (offset_times(first, offset, n_steps) == last).to_numpy()
+    bad_df = ids.iloc[starts[~ok]].reset_index(drop=True).to_frame()
+    return not ok.all(), bad_df
 
 
 def validate_continuity(
