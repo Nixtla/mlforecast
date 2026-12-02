@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 import utilsforecast.processing as ufp
 from sklearn.base import BaseEstimator, clone
-from utilsforecast.compat import DataFrame, DFType, pl, pl_DataFrame, pl_Series
+from utilsforecast.compat import DataFrame, DFType, pl_DataFrame, pl_Series
 
 from mlforecast.core import (
     DateFeature,
@@ -41,6 +41,7 @@ from mlforecast.core import (
     _name_models,
     _get_dynamic_exog_cols,
     _resolve_static_features,
+    _uid_positions,
     _validate_horizon_params,
 )
 
@@ -1122,7 +1123,7 @@ class MLForecast:
         self,
         h: int,
         train_df: Optional[DFType] = None,
-    ) -> pd.DataFrame:
+    ) -> DFType:
         # `h` and transform constraints are validated in `forecast_fitted_values`.
         # This intentionally mirrors the existing recursive prediction engine:
         # feature updates are vectorized across series at each step, but origins
@@ -1137,108 +1138,154 @@ class MLForecast:
                 )
             train_df = self._fitted_train_df_
 
-        # pandas-only algorithm; converts to pandas at its boundary
-        if isinstance(train_df, pd.DataFrame):
-            train_pd = train_df.copy()
-        else:
-            train_pd = train_df.to_pandas()
-
-        one_step = self.fcst_fitted_values_
-        # pandas-only algorithm; converts to pandas at its boundary
-        if isinstance(one_step, pd.DataFrame):
-            one_step_pd = one_step[[self.ts.id_col, self.ts.time_col]].copy()
-        else:
-            one_step_pd = one_step.select(
-                [self.ts.id_col, self.ts.time_col]
-            ).to_pandas()
-
         id_col = self.ts.id_col
         time_col = self.ts.time_col
         target_col = self.ts.target_col
-        train_pd = train_pd.sort_values([id_col, time_col]).reset_index(drop=True)
-
-        valid_one_step_times = {
-            uid: set(group[time_col].tolist())
-            for uid, group in one_step_pd.groupby(id_col, observed=True)
-        }
         dynamic = self.ts._future_input_cols
-        x_cols = [id_col, time_col, *dynamic]
-        obs_cols = [id_col, time_col, target_col, *dynamic]
-        key_statics = [
-            c for c in self.ts._key_cols if c in self.ts.static_features_.columns
-        ]
+        train = nw.from_native(train_df, eager_only=True)
+        one_step = nw.from_native(self.fcst_fitted_values_, eager_only=True)
+        if train.implementation != one_step.implementation:
+            # convert to fit's library; ids are matched to uids by value below
+            if one_step.implementation.is_polars():
+                train_df = train.to_polars()
+            else:
+                train_df = train.to_pandas()
+            train = nw.from_native(train_df, eager_only=True)
+        for col in (id_col, time_col, target_col, *dynamic):
+            if col not in train.columns:
+                raise ValueError(f"`train_df` is missing the `{col}` column.")
+        got, expected = train.schema[time_col], one_step.schema[time_col]
+        source = train_df[time_col].dtype
+        target = self.fcst_fitted_values_[time_col].dtype
+        msg = (
+            f"`train_df['{time_col}']` must have the dtype used in `fit` "
+            f"(got {source}, expected {target})."
+        )
+        # polars casts naive to aware silently; int -> datetime reads ns since
+        # 1970; float -> int truncates
+        if (
+            getattr(got, "time_zone", None) != getattr(expected, "time_zone", None)
+            or got.is_temporal() != expected.is_temporal()
+            or got.is_float() != expected.is_float()
+        ):
+            raise ValueError(msg)
+        native = ufp.copy_if_pandas(train_df, deep=False)
+        if source != target:
+            try:
+                native = ufp.assign_columns(
+                    native, time_col, ufp.cast(train_df[time_col], target)
+                )
+            except Exception as e:
+                raise ValueError(msg) from e
+        # series are matched to the fitted ids by value and keyed by their
+        # position; the rows take the fitted ids, so the clone sees fit's exact
+        # id dtype
+        uids = self.ts.uids
+        pos = _uid_positions(train_df[id_col], uids, f"`train_df['{id_col}']`")
+        if len(pos) and (pos < 0).all():
+            raise ValueError(
+                f"`train_df['{id_col}']` must have the dtype used in `fit` and "
+                f"hold its ids (got {train_df[id_col].dtype}, expected {uids.dtype})."
+            )
+        keep = pos >= 0  # ids that weren't fit are skipped
+        pos_col = nw.generate_temporary_column_name(8, train.columns)
+        native = ufp.assign_columns(native, pos_col, pos)
+        native = ufp.filter_with_mask(native, keep)
+        native = ufp.assign_columns(native, id_col, ufp.take_rows(uids, pos[keep]))
+        train = nw.from_native(ufp.drop_index_if_pandas(native), eager_only=True)
+        _warn("Computing recursive fitted values for h>1 on demand can be slow.")
+        row_col = nw.generate_temporary_column_name(8, train.columns)
+        train = train.sort([pos_col, time_col]).with_row_index(row_col)
         model_names = list(self.models_.keys())
-        # pandas-only algorithm; converts to pandas at its boundary
-        if isinstance(self.ts.static_features_, pd.DataFrame):
-            static_features_pd = self.ts.static_features_.copy(deep=True)
-        else:
-            static_features_pd = self.ts.static_features_.to_pandas()
-
-        rows = []
-        for uid, group in train_pd.groupby(id_col, observed=True):
-            group = group.sort_values(time_col).reset_index(drop=True)
-            valid_uid_times = valid_one_step_times.get(uid, set())
-            if not valid_uid_times:
-                continue
-
-            valid_origins = []
-            for origin_idx in range(len(group) - h):
-                first_fcst_time = group.iloc[origin_idx + 1][time_col]
-                if first_fcst_time not in valid_uid_times:
-                    continue
-                valid_origins.append(origin_idx)
+        # statics are paired with uids by position
+        statics = nw.from_native(self.ts.static_features_, eager_only=True).drop(id_col)
+        one_step_pos = _uid_positions(self.fcst_fitted_values_[id_col], uids)
+        one_step_keys = one_step.select(time_col).with_columns(
+            nw.new_series(
+                pos_col,
+                one_step_pos,
+                nw.Int64(),
+                backend=nw.get_native_namespace(train),
+            )
+        )
+        # rows whose (series, time) has a one-step fitted value
+        valid_rows = train.join(one_step_keys, on=[pos_col, time_col], how="semi")[
+            row_col
+        ].to_numpy()
+        is_valid = np.zeros(train.shape[0], dtype=bool)
+        is_valid[valid_rows] = True
+        obs_cols = [id_col, time_col, target_col, *dynamic]
+        rows: List[int] = []
+        out: Dict[str, list] = {m: [] for m in model_names}
+        for (p,), group in train.group_by(pos_col):
+            # origin i is valid if rows i+1..i+h all have one-step values: a
+            # dynamic key can send a step to a bucket whose feature is still
+            # NaN, and each bucket holds as many rows as in the one-step pass
+            n_origins = max(len(group) - h, 0)
+            group_valid = is_valid[group[row_col].to_numpy()]
+            ok = np.ones(n_origins, dtype=bool)
+            for k in range(1, h + 1):
+                ok &= group_valid[k : k + n_origins]
+            valid_origins = np.flatnonzero(ok).tolist()
             if not valid_origins:
                 continue
 
             # Fit once on the first valid origin and then move through origins with updates.
             first_origin = valid_origins[0]
-            hist = group.iloc[: first_origin + 1]
-            hist = hist[[id_col, time_col, target_col, *key_statics, *dynamic]]
-            # a one-series instance wearing the parent's statics and feature
-            # order; `hist` only carries the static key columns
-            temp_ts = self.ts._clone_warm(
-                hist, static_features=[id_col, *key_statics], non_feature_cols=None
-            )
-            temp_ts.static_features_ = static_features_pd[
-                static_features_pd[id_col].eq(uid)
-            ].reset_index(drop=True)
-            temp_ts.static_features = self.ts.static_features
+            hist = group[: first_origin + 1].select(obs_cols)
+            if statics.columns:
+                hist = hist.join(statics[int(p) : int(p) + 1], how="cross")
+            temp_ts = self.ts._clone_warm(nw.to_native(hist))
+            # the clone orders features by `hist`'s columns; the models expect fit's
             temp_ts.features_order_ = list(self.ts.features_order_)
 
-            obs_frame = group[obs_cols]
             current_origin = first_origin
             for origin_idx in valid_origins:
-                if origin_idx > current_origin:
-                    # Advance the state to the current origin with observed values.
-                    for update_idx in range(current_origin + 1, origin_idx + 1):
-                        temp_ts.update(obs_frame.iloc[[update_idx]])
-                    current_origin = origin_idx
+                # Advance the state to the current origin with observed values.
+                for update_idx in range(current_origin + 1, origin_idx + 1):
+                    obs = group[update_idx : update_idx + 1].select(obs_cols)
+                    temp_ts.update(nw.to_native(obs))
+                current_origin = origin_idx
 
-                future = group.iloc[origin_idx + 1 : origin_idx + h + 1]
-                if future.shape[0] < h:
-                    continue
-                X_df = future[x_cols] if dynamic else None
-                preds = temp_ts.predict(models=self.models_, horizon=h, X_df=X_df)
-                pred_last = preds.iloc[-1]
-                target_idx = origin_idx + h
-                row = {
-                    id_col: group.iloc[target_idx, group.columns.get_loc(id_col)],
-                    time_col: group.iloc[target_idx, group.columns.get_loc(time_col)],
-                    target_col: group.iloc[
-                        target_idx, group.columns.get_loc(target_col)
-                    ],
-                    "h": h,
-                }
+                X_df = None
+                if dynamic:
+                    future = group[origin_idx + 1 : origin_idx + h + 1]
+                    X_df = nw.to_native(future.select([id_col, time_col, *dynamic]))
+                preds = nw.from_native(
+                    temp_ts.predict(models=self.models_, horizon=h, X_df=X_df),
+                    eager_only=True,
+                )
+                rows.append(int(group.item(origin_idx + h, row_col)))
                 for model_name in model_names:
-                    row[model_name] = pred_last[model_name]
-                rows.append(row)
+                    out[model_name].append(preds.item(h - 1, model_name))
 
-        cols = [id_col, time_col, target_col, "h", *model_names]
-        if not rows:
-            return pd.DataFrame(columns=cols)
-        result = pd.DataFrame(rows)[cols]
-        result = result.sort_values([id_col, time_col]).reset_index(drop=True)
-        return result
+        # `train` is ordered by series position and time, and so are its rows
+        order = np.argsort(rows, kind="stable")
+        backend = nw.get_native_namespace(train)
+        # output ids are gathered from the one-step values by position, so they
+        # keep h=1's id dtype after `update` extends uids
+        one_step_row = np.empty(len(uids), dtype=np.int64)
+        one_step_row[one_step_pos] = np.arange(len(one_step_pos))
+        picked = train[sorted(rows)]
+        out_ids = one_step[id_col][one_step_row[picked[pos_col].to_numpy()]]
+        result = (
+            picked.select(time_col, target_col)
+            .with_columns(
+                out_ids,
+                nw.new_series("h", [h] * len(rows), nw.Int64(), backend=backend),
+                *[
+                    nw.new_series(
+                        m,
+                        np.asarray(out[m])[order],
+                        one_step.schema[m],
+                        backend=backend,
+                    )
+                    for m in model_names
+                ],
+            )
+            .select(id_col, time_col, target_col, "h", *model_names)
+        )
+        return ufp.drop_index_if_pandas(nw.to_native(result))
 
     @_stage("fit")
     def fit(
@@ -1455,7 +1502,9 @@ class MLForecast:
                 when global or grouped lag transforms are configured.
             train_df (pandas or polars DataFrame, optional): Training data to use when computing
                 recursive fitted values for ``h>1`` on demand. Pass this to avoid caching a full
-                copy of the training data on the fitted object. Defaults to None.
+                copy of the training data on the fitted object. A frame from the
+                other dataframe library is converted to the one used in `fit`; ids
+                that weren't fit are skipped. Defaults to None.
 
         Returns:
             pandas or polars DataFrame: DataFrame with the following columns:
@@ -1517,17 +1566,9 @@ class MLForecast:
                         "On-demand recursive fitted values for `h>1` are not supported when using "
                         f"pooled lag transforms whose bucket_by doesn't include '{self.ts.id_col}'."
                     )
-                _warn(
-                    "Computing recursive fitted values for h>1 on demand can be slow."
-                )
-                res_pd = self._compute_recursive_fitted_values_on_demand(
+                res = self._compute_recursive_fitted_values_on_demand(
                     h, train_df=train_df
                 )
-                # convert the pandas-only recursive result back to the origin backend
-                if isinstance(self.fcst_fitted_values_, pd.DataFrame):
-                    res = res_pd
-                else:
-                    res = pl.from_pandas(res_pd)
         if "h" not in res.columns:
             res = ufp.assign_columns(res, "h", np.int64(h))
         res = _ensure_h_int64(res)

@@ -5,6 +5,7 @@ from itertools import product
 from pathlib import Path
 
 import lightgbm as lgb
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -12,7 +13,7 @@ import pytest
 import utilsforecast.processing as ufp
 import xgboost as xgb
 from sklearn import set_config
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LinearRegression
 from utilsforecast.feature_engineering import fourier, time_features
@@ -245,7 +246,10 @@ def test_recursive_forecast_fitted_values_on_demand_h_matches_slow_baseline():
                 }
             )
     expected = (
-        pd.DataFrame(rows).sort_values(["unique_id", "ds"]).reset_index(drop=True)
+        pd.DataFrame(rows)
+        .astype({"unique_id": df["unique_id"].dtype})
+        .sort_values(["unique_id", "ds"])
+        .reset_index(drop=True)
     )
 
     pd.testing.assert_frame_equal(fast, expected)
@@ -313,6 +317,211 @@ def test_recursive_forecast_fitted_values_on_demand_h_with_static_features():
     assert np.isfinite(fitted_h3["LinearRegression"].to_numpy()).all()
 
 
+def _issue_832_df():
+    parts = []
+    for uid, n in [("s0", 37), ("s1", 40), ("s2", 45)]:
+        promo = np.zeros(n, dtype=int)
+        promo[::5] = 1
+        parts.append(
+            pd.DataFrame(
+                {
+                    "unique_id": uid,
+                    "ds": pd.date_range(end="2024-03-01", periods=n, freq="D"),
+                    "y": np.arange(n, dtype=float),
+                    "promo": promo,
+                }
+            )
+        )
+    df = pd.concat(parts, ignore_index=True)
+    df["brand"] = df["unique_id"].str[-1].astype(int)
+    return df
+
+
+def _to_832_engine(pdf, engine):
+    if engine == "pandas":
+        return pdf
+    out = pl.from_pandas(pdf)
+    if engine == "polars_cat":
+        out = out.with_columns(pl.col("unique_id").cast(pl.Categorical))
+    return out
+
+
+def _transfer_oracle(fcst, df, h, dynamic=()):
+    # h-step fitted values from `transfer`: each origin whose next h steps all
+    # have a one-step value gives row h-1 of predict
+    df = nw.from_native(df, eager_only=True).sort("unique_id", "ds")
+    one_step = nw.from_native(fcst.fcst_fitted_values_, eager_only=True)
+    valid = df.join(one_step.select("unique_id", "ds"), on=["unique_id", "ds"])
+    valid = set(zip(valid["unique_id"].to_list(), valid["ds"].to_list()))
+    cols = ["unique_id", "ds", *fcst.models_]
+    rows = []
+    for _, group in df.group_by("unique_id"):
+        keys = list(zip(group["unique_id"].to_list(), group["ds"].to_list()))
+        for origin in range(len(group) - h):
+            if all(keys[origin + k] in valid for k in range(1, h + 1)):
+                fut = group[origin + 1 : origin + h + 1].select(*cols[:2], *dynamic)
+                preds = fcst.transfer(group[: origin + 1].to_native()).predict(
+                    h=h, X_df=fut.to_native() if dynamic else None
+                )
+                rows.append(nw.from_native(preds, eager_only=True)[h - 1].select(cols))
+    assert rows, "oracle found no valid origins"
+    return nw.concat(rows).sort("unique_id", "ds").to_pandas()
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "pandas",
+        "polars",
+        pytest.param(
+            "polars_cat",
+            # each transferred slice has its own local categorical encoding
+            marks=pytest.mark.filterwarnings(
+                "ignore::polars.exceptions.CategoricalRemappingWarning"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("h", [2, 3])
+# ["unique_id", "brand"] isn't a case: a static-only id key is rejected at fit
+# (each bucket would be a single series)
+@pytest.mark.parametrize(
+    "key",
+    [["unique_id", "promo", "brand"], ["unique_id", "promo"]],
+    ids=["promo_brand", "promo"],
+)
+def test_recursive_fitted_values_skip_origins_with_nan_steps(key, engine, h):
+    # issue #832: with promo in the key, promo rows 5 and 10 have no one-step
+    # value (empty bucket), so every origin whose h steps reach them is skipped
+    df = _issue_832_df()
+    fcst = MLForecast(
+        models={"lr": LinearRegression()},
+        freq="D" if engine == "pandas" else "1d",
+        lag_transforms={1: [RollingMean(3, bucket_by=key)]},
+    )
+    fcst.fit(_to_832_engine(df, engine), static_features=["brand"], fitted=True)
+    # the mark covers the `transfer` slices below; h>1 itself must not re-encode
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fitted = fcst.forecast_fitted_values(h=h)
+    assert not [
+        w for w in caught if w.category is pl.exceptions.CategoricalRemappingWarning
+    ]
+    assert type(fitted) is type(fcst.fcst_fitted_values_)
+    if engine != "pandas":
+        fitted = fitted.to_pandas()
+    s1 = _to_832_engine(df[df["unique_id"] == "s1"], engine)
+    expected = _transfer_oracle(fcst, s1, h, dynamic=["promo"])
+    got = fitted[fitted["unique_id"].astype(str) == "s1"]
+    assert got["ds"].tolist() == expected["ds"].tolist()
+    np.testing.assert_allclose(got["lr"], expected["lr"])
+
+
+@pytest.mark.parametrize(
+    "engine", ["pandas", "polars", "polars_enum", "polars_lexical"]
+)
+# no series of length 9 has h=6 origins, so the h=6 result is empty
+@pytest.mark.parametrize(
+    "lengths", [[9, 9, 9], [30, 35, 40]], ids=["all_short", "long"]
+)
+def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_dtype(
+    engine, lengths
+):
+    df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    "unique_id": f"id_{i}",
+                    "ds": pd.date_range("2000-01-01", periods=n, freq="D"),
+                    "y": np.arange(n, dtype=float) % 7 + i,
+                }
+            )
+            for i, n in enumerate(lengths)
+        ],
+        ignore_index=True,
+    )
+    df["unique_id"] = df["unique_id"].astype("category")
+    if engine != "pandas":
+        dtype = {
+            "polars": pl.Categorical,
+            "polars_enum": pl.Enum(["id_0", "id_1", "id_2"]),
+            "polars_lexical": pl.Categorical("lexical"),
+        }[engine]
+        df = pl.from_pandas(df).with_columns(
+            pl.col("unique_id").cast(pl.String).cast(dtype)
+        )
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq="1d" if engine != "pandas" else "D",
+        lags=[1, 7],
+    )
+    fcst.fit(df, fitted=True)
+    h1 = fcst.forecast_fitted_values(h=1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        h6 = fcst.forecast_fitted_values(h=6)
+    assert not [
+        w for w in caught if w.category is pl.exceptions.CategoricalRemappingWarning
+    ]
+    assert h6["unique_id"].dtype == h1["unique_id"].dtype
+    if engine == "pandas":
+        assert h6["unique_id"].cat.categories.tolist() == ["id_0", "id_1", "id_2"]
+    else:
+        # concat raises StringCacheMismatchError if the categories diverge
+        assert pl.concat([h1, h6.select(h1.columns)]).height == len(h1) + len(h6)
+
+
+class _CategoricalIdRegressor(BaseEstimator, RegressorMixin):
+    # fails if the polars id feature doesn't reach predict as a categorical
+    def fit(self, X, y):
+        self.model_ = LinearRegression().fit(X.drop("unique_id"), y)
+        return self
+
+    def predict(self, X):
+        assert X["unique_id"].dtype == pl.Categorical
+        return self.model_.predict(X.drop("unique_id"))
+
+
+@pytest.mark.filterwarnings("ignore::polars.exceptions.CategoricalRemappingWarning")
+def test_recursive_forecast_fitted_values_on_demand_keeps_categorical_id_feature():
+    df = generate_daily_series(2, min_length=30, max_length=30, engine="polars")
+    df = df.with_columns(pl.col("unique_id").cast(pl.String).cast(pl.Categorical))
+    fcst = MLForecast(models=_CategoricalIdRegressor(), freq="1d", lags=[1, 2])
+    fcst.fit(df, static_features=["unique_id"], fitted=True)
+    h1 = fcst.forecast_fitted_values(h=1)
+    h2 = fcst.forecast_fitted_values(h=2)
+    assert h2.height > 0
+    assert h2["unique_id"].dtype == h1["unique_id"].dtype
+
+
+def test_recursive_forecast_fitted_values_on_demand_keeps_mixed_type_category_ids():
+    # pandas categories [1, 2, "1"]: casting the id to string would merge 1 and "1"
+    rng = np.random.default_rng(0)
+    df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    "unique_id": uid,
+                    "ds": pd.date_range("2020", periods=15, freq="D"),
+                    "y": rng.normal(10, 1, 15).cumsum(),
+                    "brand": i,
+                }
+            )
+            for i, uid in enumerate((1, "1", 2))
+        ],
+        ignore_index=True,
+    )
+    df["unique_id"] = pd.Categorical(df["unique_id"].astype(object))
+    fcst = MLForecast(models={"lr": LinearRegression()}, freq="D", lags=[1, 2])
+    fcst.fit(df, fitted=True, static_features=["brand"])
+    got = fcst.forecast_fitted_values(h=2).sort_values(["unique_id", "ds"])
+    expected = _transfer_oracle(fcst, df, 2)
+    assert len(got) == 36
+    assert got["unique_id"].tolist() == expected["unique_id"].tolist()
+    assert got["ds"].tolist() == expected["ds"].tolist()
+    np.testing.assert_allclose(got["lr"], expected["lr"])
+
+
 def test_recursive_forecast_fitted_values_on_demand_h_with_train_df_override():
     h = 3
     df = generate_daily_series(2, min_length=50, max_length=50)
@@ -328,6 +537,250 @@ def test_recursive_forecast_fitted_values_on_demand_h_with_train_df_override():
     assert "h" in fitted_h3.columns
     assert fitted_h3["h"].eq(h).all()
     assert np.isfinite(fitted_h3["LinearRegression"].to_numpy()).all()
+
+
+@pytest.mark.parametrize("as_numpy", [False, True])
+def test_recursive_forecast_fitted_values_on_demand_with_fitted_statics(as_numpy):
+    df = generate_daily_series(2, min_length=50, max_length=50)
+    df["brand"] = df["unique_id"].cat.codes
+    df["promo"] = (np.arange(len(df)) % 5 == 0).astype(int)
+    # static before dynamic: fit orders features as frame order (brand, promo), but
+    # the warm clone joins statics after its own columns (promo, brand)
+    df = df[["unique_id", "brand", "ds", "y", "promo"]]
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(
+        df,
+        static_features=["brand"],
+        fitted=True,
+        cache_train_df=False,
+        as_numpy=as_numpy,
+    )
+    fitted = fcst.forecast_fitted_values(h=2, train_df=df.drop(columns="brand"))
+    pd.testing.assert_frame_equal(fitted, fcst.forecast_fitted_values(h=2, train_df=df))
+    # one origin against `transfer`, so a feature swap (silent with
+    # `as_numpy=True`) can't hide behind both sides being equally wrong
+    hist = df.groupby("unique_id", observed=True).head(20)
+    future = df.groupby("unique_id", observed=True).nth([20, 21])
+    expected = fcst.transfer(hist).predict(
+        h=2, X_df=future[["unique_id", "ds", "promo"]]
+    )
+    expected = expected.groupby("unique_id", observed=True).nth(1)
+    got = fitted.merge(expected[["unique_id", "ds"]])
+    np.testing.assert_allclose(
+        got["LinearRegression"], expected["LinearRegression"].to_numpy()
+    )
+
+
+class _Float32LinearRegression(BaseEstimator):
+    def fit(self, X, y):
+        self.model_ = LinearRegression().fit(X, y)
+        return self
+
+    def predict(self, X):
+        return self.model_.predict(X).astype(np.float32)
+
+
+def test_recursive_forecast_fitted_values_on_demand_keeps_model_dtype():
+    df = generate_daily_series(2, min_length=50, max_length=50)
+    fcst = MLForecast(models={"lr32": _Float32LinearRegression()}, freq="D", lags=[1])
+    fcst.fit(df, fitted=True)
+    h1 = fcst.forecast_fitted_values(h=1)
+    assert h1["lr32"].dtype == np.float32
+    assert fcst.forecast_fitted_values(h=2)["lr32"].dtype == h1["lr32"].dtype
+
+
+@pytest.mark.parametrize("fit_engine", ["pandas", "polars"])
+def test_recursive_forecast_fitted_values_on_demand_converts_other_dataframe_library(
+    fit_engine,
+):
+    pd_df = generate_daily_series(2, min_length=50, max_length=50)
+    pl_df = pl.from_pandas(pd_df)
+    fit_df, other = (pd_df, pl_df) if fit_engine == "pandas" else (pl_df, pd_df)
+    freq = "D" if fit_engine == "pandas" else "1d"
+    fcst = MLForecast(models=LinearRegression(), freq=freq, lags=[1, 7])
+    fcst.fit(fit_df, fitted=True, static_features=[], cache_train_df=False)
+    expected = fcst.forecast_fitted_values(h=2, train_df=fit_df)
+    got = fcst.forecast_fitted_values(h=2, train_df=other)
+    assert type(got) is type(expected)
+    assert len(got) > 0
+    if fit_engine == "pandas":
+        pd.testing.assert_frame_equal(got, expected)
+    else:
+        assert got.equals(expected)
+
+
+def _on_demand_fit_frame(engine, ids="category", int_ds=False):
+    df = generate_daily_series(3, min_length=30, max_length=40)
+    if ids == "object":
+        df["unique_id"] = df["unique_id"].astype(object)
+    if int_ds:
+        df["ds"] = df.groupby("unique_id", observed=True).cumcount() + 1
+    if engine == "polars":
+        df = pl.from_pandas(df).with_columns(
+            pl.col("unique_id").cast(pl.String).cast(pl.Categorical)
+        )
+    return df
+
+
+def _pd_superset(df):
+    extra = df[df["unique_id"] == "id_0"].assign(unique_id="id_extra")
+    return pd.concat([df.astype({"unique_id": object}), extra], ignore_index=True)
+
+
+def _pl_superset(df):
+    extra = df.filter(pl.col("unique_id") == "id_0").with_columns(
+        pl.lit("id_extra").cast(pl.Categorical).alias("unique_id")
+    )
+    return pl.concat([df, extra])
+
+
+@pytest.mark.parametrize(
+    "engine, fit_kwargs, make_train",
+    [
+        ("pandas", {}, lambda df: df.astype({"unique_id": str})),
+        ("pandas", {"ids": "object"}, lambda df: df.astype({"unique_id": "string"})),
+        (
+            "pandas",
+            {"ids": "object"},
+            lambda df: df.astype({"unique_id": "string[pyarrow]"}),
+        ),
+        ("pandas", {"ids": "object"}, lambda df: df.astype({"unique_id": "category"})),
+        ("pandas", {}, lambda df: df.astype({"ds": "datetime64[us]"})),
+        ("pandas", {"int_ds": True}, lambda df: df.astype({"ds": "int32"})),
+        (
+            "pandas",
+            {},
+            lambda df: df[df["unique_id"] != "id_0"].assign(
+                unique_id=lambda d: d["unique_id"].cat.remove_unused_categories()
+            ),
+        ),
+        ("pandas", {}, _pd_superset),
+        ("polars", {}, lambda df: df.with_columns(pl.col("unique_id").cast(pl.String))),
+        (
+            "polars",
+            {},
+            lambda df: df.with_columns(pl.col("ds").cast(pl.Datetime("us"))),
+        ),
+        (
+            "polars",
+            {"int_ds": True},
+            lambda df: df.with_columns(pl.col("ds").cast(pl.Int32)),
+        ),
+        ("polars", {}, _pl_superset),
+    ],
+)
+def test_recursive_forecast_fitted_values_on_demand_casts_train_df_id_and_time(
+    engine, fit_kwargs, make_train
+):
+    df = _on_demand_fit_frame(engine, **fit_kwargs)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq=1 if fit_kwargs.get("int_ds") else ("D" if engine == "pandas" else "1d"),
+        lags=[1, 7],
+    )
+    fcst.fit(df, fitted=True, cache_train_df=False)
+    train = make_train(df)
+    expected = fcst.forecast_fitted_values(h=2, train_df=df)
+    got = fcst.forecast_fitted_values(h=2, train_df=train)
+    if engine == "polars":
+        assert got.schema == expected.schema
+        # to_pandas lists every category in polars' global cache
+        expected, got = (
+            x.with_columns(pl.col("unique_id").cast(pl.String)).to_pandas()
+            for x in (expected, got)
+        )
+    ids = {str(uid) for uid in nw.from_native(train)["unique_id"].to_list()}
+    expected = expected[expected["unique_id"].astype(str).isin(ids)]
+    pd.testing.assert_frame_equal(got, expected.reset_index(drop=True))
+
+
+def _digit_ids(df):
+    return df.assign(unique_id=df["unique_id"].astype(str).str[-1])
+
+
+def _int_ds(df):
+    return df.assign(ds=df.groupby("unique_id", observed=True).cumcount() + 1)
+
+
+def _localize(tz):
+    return lambda df: df.assign(ds=df["ds"].dt.tz_localize(tz))
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize(
+    "make_fit, make_train",
+    [
+        # polars casts naive to aware silently
+        (lambda df: df, _localize("UTC")),
+        (_localize("UTC"), _localize("US/Eastern")),
+        # int -> datetime reads ns since 1970
+        (lambda df: df, lambda df: df.assign(ds=df["ds"].astype("int64"))),
+        # float -> int truncates
+        (_int_ds, lambda df: _int_ds(df).astype({"ds": "float64"})),
+        # ints and strings never denote the same series
+        (_digit_ids, lambda df: _digit_ids(df).astype({"unique_id": int})),
+        (lambda df: _digit_ids(df).astype({"unique_id": int}), _digit_ids),
+    ],
+    ids=["naive-utc", "utc-eastern", "datetime-int", "int-float", "str-int", "int-str"],
+)
+def test_recursive_forecast_fitted_values_on_demand_rejects_other_dtype(
+    engine, make_fit, make_train
+):
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    fit_df, train = make_fit(df), make_train(df)
+    int_ds = pd.api.types.is_integer_dtype(fit_df["ds"])
+    if engine == "polars":
+        fit_df, train = pl.from_pandas(fit_df), pl.from_pandas(train)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq=1 if int_ds else ("D" if engine == "pandas" else "1d"),
+        lags=[1],
+    )
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    with pytest.raises(ValueError, match="dtype used in `fit`"):
+        fcst.forecast_fitted_values(h=2, train_df=train)
+
+
+@pytest.mark.parametrize("col", ["unique_id", "y", "x"])
+def test_recursive_forecast_fitted_values_on_demand_rejects_missing_column(col):
+    df = generate_daily_series(2, min_length=50, max_length=50).assign(x=1.0)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(df, fitted=True, cache_train_df=False)
+    with pytest.raises(ValueError, match=f"missing the `{col}` column"):
+        fcst.forecast_fitted_values(h=2, train_df=df.drop(columns=col))
+
+
+def _int_ids(df):
+    return df.assign(unique_id=df["unique_id"].cat.codes.astype("int64"))
+
+
+@pytest.mark.parametrize(
+    "make_fit, make_train, raises",
+    [
+        (lambda df: _int_ids(df).astype({"unique_id": "category"}), _int_ids, False),
+        (_int_ids, lambda df: _int_ids(df).astype({"unique_id": "category"}), False),
+        # str categories never hold an int id
+        (lambda df: df, _int_ids, True),
+    ],
+    ids=["cat->int", "int->cat", "strcat->int"],
+)
+def test_recursive_fitted_values_on_demand_int_ids_vs_int_categories(
+    make_fit, make_train, raises
+):
+    df = generate_daily_series(3, min_length=30, max_length=30)
+    fit_df, train = make_fit(df), make_train(df)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    if raises:
+        with pytest.raises(ValueError, match="dtype used in `fit`"):
+            fcst.forecast_fitted_values(h=2, train_df=train)
+        return
+    expected = fcst.forecast_fitted_values(h=2, train_df=fit_df)
+    got = fcst.forecast_fitted_values(h=2, train_df=train)
+    assert len(got) > 0
+    # the ids keep fit's dtype, as at h=1
+    assert got["unique_id"].dtype == fit_df["unique_id"].dtype
+    pd.testing.assert_frame_equal(got, expected)
 
 
 def test_recursive_forecast_fitted_values_on_demand_h_requires_train_df_without_cache():
@@ -3339,3 +3792,19 @@ def test_forecast_fitted_values_without_pooled_states():
     del fcst.ts._pooled_states
     with pytest.warns(UserWarning, match="on demand"):
         pd.testing.assert_frame_equal(fcst.forecast_fitted_values(h=2), expected)
+
+
+def test_recursive_forecast_fitted_values_on_demand_series_shorter_than_h():
+    long_df = generate_daily_series(1, min_length=30, max_length=30)
+    short = generate_daily_series(1, min_length=4, max_length=4).assign(
+        unique_id="id_short"
+    )
+    df = pd.concat([long_df, short], ignore_index=True)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(df, fitted=True, static_features=[])
+    got = fcst.forecast_fitted_values(h=6)
+    assert "id_short" not in set(got["unique_id"].astype(str))
+    expected = _transfer_oracle(fcst, df, 6)
+    assert len(got) == len(expected)
+    assert got["ds"].tolist() == expected["ds"].tolist()
+    np.testing.assert_allclose(got["LinearRegression"], expected["LinearRegression"])
