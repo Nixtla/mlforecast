@@ -1,6 +1,5 @@
 import numpy as np
 import pandas as pd
-import polars as pl
 import pytest
 from sklearn.linear_model import LinearRegression
 
@@ -36,6 +35,7 @@ def _frames(engine, train_categories, future_categories, feature="x"):
                     frame["unique_id"], categories=categories
                 )
         else:
+            pl = pytest.importorskip("polars")
             if categories is not None:
                 # local categorical (no StringCache): physical order is first-seen order
                 rank = [categories.index(uid) for uid in frame["unique_id"]]
@@ -106,8 +106,11 @@ def test_predict_future_inputs_follow_fitted_id_order(
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 @pytest.mark.parametrize("mode", ["recursive", "direct", "sparse"])
-def test_predict_preserves_future_feature_named_like_order_column(engine, mode):
-    _check_alignment(engine, mode, None, None, None, feature="_mlforecast_id_order")
+@pytest.mark.parametrize("feature", ["_mlforecast_id_order", "_start", "_end"])
+def test_predict_preserves_future_feature_named_like_validation_column(
+    engine, mode, feature
+):
+    _check_alignment(engine, mode, None, None, None, feature=feature)
 
 
 def _to_pandas(df):

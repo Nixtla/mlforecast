@@ -2302,19 +2302,22 @@ class TimeSeries:
                 starts = ufp.offset_times(self.last_dates, self.freq, 1)
                 ends = ufp.offset_times(self.last_dates, self.freq, horizon)
                 expected_rows_X = len(self.uids) * horizon
-                order_col = "_mlforecast_id_order"
-                while order_col in X_df.columns:
-                    order_col += "_"
+                validation_cols = []
+                for col in ("_start", "_end", "_mlforecast_id_order"):
+                    while col in X_df.columns:
+                        col += "_"
+                    validation_cols.append(col)
+                start_col, end_col, order_col = validation_cols
                 dates_validation = type(X_df)(
                     {
                         self.id_col: self.uids,
-                        "_start": starts,
-                        "_end": ends,
+                        start_col: starts,
+                        end_col: ends,
                         order_col: np.arange(len(self.uids)),
                     }
                 )
                 X_df = ufp.join(X_df, dates_validation, on=self.id_col)
-                mask = ufp.between(X_df[self.time_col], X_df["_start"], X_df["_end"])
+                mask = ufp.between(X_df[self.time_col], X_df[start_col], X_df[end_col])
                 X_df = ufp.filter_with_mask(X_df, mask)
                 if X_df.shape[0] < expected_rows_X:
                     raise ValueError(
@@ -2328,7 +2331,7 @@ class TimeSeries:
                     X_df = ufp.sort(X_df, [order_col, self.time_col])
                     X_df = ufp.drop_columns(
                         X_df,
-                        [self.id_col, self.time_col, "_start", "_end", order_col],
+                        [self.id_col, self.time_col, *validation_cols],
                     )
                 else:
                     X_df = None
