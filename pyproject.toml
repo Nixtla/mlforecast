@@ -79,7 +79,8 @@ dev = [
     "pytest-codspeed",
     "pytest-rerunfailures",
     "pytest-timeout",
-    "mkdocstrings-parser @ git+https://github.com/Nixtla/mkdocstrings-parser@main"
+    "mkdocstrings-parser @ git+https://github.com/Nixtla/mkdocstrings-parser@main",
+    "import-linter>=2.17",
 ]
 
 [tool.setuptools]
@@ -100,6 +101,16 @@ select = ["F", "ARG", "TID251"]
 [tool.ruff.lint.per-file-ignores]
 "!mlforecast/**" = ["TID251"]
 "mlforecast/_warnings.py" = ["TID251"]
+
+[tool.importlinter]
+root_package = "mlforecast"
+
+# _common is moved out of mlforecast later, so it must not depend on it
+[[tool.importlinter.contracts]]
+name = "mlforecast._common imports nothing from mlforecast"
+type = "forbidden"
+source_modules = ["mlforecast._common"]
+forbidden_modules = ["mlforecast.*"]
 
 [tool.mypy]
 ignore_missing_imports = true
