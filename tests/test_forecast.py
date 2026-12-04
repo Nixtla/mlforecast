@@ -1710,6 +1710,29 @@ def test_horizons_prediction_partial():
     assert preds.shape[0] == n_series * 1
 
 
+@pytest.mark.parametrize("method", ["conformal_distribution", "conformal_error"])
+@pytest.mark.parametrize("h", [3, 4])
+def test_horizons_prediction_intervals(method, h):
+    """Sparse horizons get the intervals of the same steps of max_horizon."""
+    df = generate_daily_series(3, min_length=50, max_length=70)
+    level = [80, 95]
+
+    def forecast(**kwargs):
+        fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 2])
+        fcst.fit(
+            df,
+            prediction_intervals=PredictionIntervals(n_windows=3, h=4, method=method),
+            **kwargs,
+        )
+        return fcst.predict(h=h, level=level)
+
+    sparse = forecast(horizons=[2, 4])
+    dense = forecast(max_horizon=4)
+    expected = sparse[["unique_id", "ds"]].merge(dense, on=["unique_id", "ds"])
+    assert sparse.shape[0] == df["unique_id"].nunique() * (h // 2)
+    pd.testing.assert_frame_equal(sparse, expected)
+
+
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 def test_horizons_prediction_dates_series_major(engine):
     """Sparse-horizon dates stay with their series when series end on different dates (#814)."""
