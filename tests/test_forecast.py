@@ -29,6 +29,7 @@ from mlforecast.target_transforms import Differences, LocalStandardScaler
 from mlforecast.utils import (
     PredictionIntervals,
     Recalibration,
+    ScaleAlignment,
     generate_daily_series,
     generate_prices_for_series,
     generate_series,
@@ -2129,6 +2130,27 @@ def test_horizons_cross_validation_with_target_transforms():
     n_windows = 2
     n_horizons = 2  # [7, 14]
     assert cv_results.shape[0] == n_series * n_windows * n_horizons
+
+
+@pytest.mark.parametrize("method", [None, Recalibration(h=14), ScaleAlignment()])
+def test_horizons_prediction_intervals_match_max_horizon(method):
+    # the models and conformity scores of steps 7 and 14 are the same with
+    # horizons=[7, 14] and max_horizon=14, so their intervals must be too
+    df = generate_daily_series(3, min_length=100, max_length=120)
+    new_df = generate_daily_series(2, min_length=100, max_length=120, seed=1)
+    new_df["unique_id"] = new_df["unique_id"].astype(str) + "_new"
+
+    def forecast(**fit_kwargs):
+        fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 7])
+        fcst.fit(df, prediction_intervals=PredictionIntervals(h=14), **fit_kwargs)
+        if method is not None:
+            fcst = fcst.transfer(new_df, method)
+        return fcst.predict(h=14, level=[80, 95])
+
+    sparse = forecast(horizons=[7, 14])
+    dense = forecast(max_horizon=14)
+    expected = dense.merge(sparse[["unique_id", "ds"]])
+    pd.testing.assert_frame_equal(sparse, expected)
 
 
 def test_polars_catboost_cross_validation():
