@@ -89,6 +89,16 @@ date_features_dtypes = {
     "is_year_end": np.uint8,
 }
 
+# polars attribute and value offset of the string date features that differ from pandas
+_PL_DATE_ATTRS = {
+    "dayofweek": ("weekday", -1),
+    "day_of_week": ("weekday", -1),
+    "weekday": ("weekday", -1),
+    "dayofyear": ("ordinal_day", 0),
+    "day_of_year": ("ordinal_day", 0),
+    "weekofyear": ("week", 0),
+}
+
 
 def _build_function_transform_name(tfm: Callable, lag: int, *args) -> str:
     """Creates a name for a transformation based on `lag`, the name of the function and its arguments."""
@@ -1241,7 +1251,8 @@ class TimeSeries:
                 if feat_dtype is not None:
                     feat_vals = feat_vals.astype(feat_dtype)
         else:
-            feat_vals = getattr(dates.dt, feature)()
+            attr, offset = _PL_DATE_ATTRS.get(feature, (feature, 0))
+            feat_vals = getattr(dates.dt, attr)() + offset
         return {feat_name: feat_vals}
 
     def _transform(
