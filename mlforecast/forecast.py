@@ -1137,108 +1137,126 @@ class MLForecast:
                 )
             train_df = self._fitted_train_df_
 
+        id_col = self.ts.id_col
+        time_col = self.ts.time_col
+        target_col = self.ts.target_col
+        dynamic = self.ts._future_input_cols
+        key_statics = [
+            c for c in self.ts._key_cols if c in self.ts.static_features_.columns
+        ]
+        used_cols = [id_col, time_col, target_col, *key_statics, *dynamic]
+        for col in used_cols:
+            if col not in train_df.columns:
+                raise ValueError(f"`train_df` is missing the `{col}` column.")
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(train_df, pd.DataFrame):
-            train_pd = train_df.copy()
+            train_pd = train_df[used_cols]
         else:
-            train_pd = train_df.to_pandas()
+            train_pd = train_df.select(used_cols).to_pandas()
 
         one_step = self.fcst_fitted_values_
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(one_step, pd.DataFrame):
-            one_step_pd = one_step[[self.ts.id_col, self.ts.time_col]].copy()
+            one_step_pd = one_step[[self.ts.id_col, self.ts.time_col]]
         else:
             one_step_pd = one_step.select(
                 [self.ts.id_col, self.ts.time_col]
             ).to_pandas()
 
-        id_col = self.ts.id_col
-        time_col = self.ts.time_col
-        target_col = self.ts.target_col
+        got, expected = train_pd[time_col].dtype, one_step_pd[time_col].dtype
+        msg = (
+            f"`train_df['{time_col}']` must have the dtype used in `fit` "
+            f"(got {train_df[time_col].dtype}, "
+            f"expected {self.fcst_fitted_values_[time_col].dtype})."
+        )
+        # int -> datetime reads ns since 1970; float -> int truncates
+        if (
+            str(getattr(got, "tz", None)) != str(getattr(expected, "tz", None))
+            or pd.api.types.is_datetime64_any_dtype(got)
+            != pd.api.types.is_datetime64_any_dtype(expected)
+            or pd.api.types.is_float_dtype(got) != pd.api.types.is_float_dtype(expected)
+        ):
+            raise ValueError(msg)
         train_pd = train_pd.sort_values([id_col, time_col]).reset_index(drop=True)
+        if got != expected:
+            try:
+                train_pd[time_col] = train_pd[time_col].astype(expected)
+            except Exception as e:
+                raise ValueError(msg) from e
 
-        valid_one_step_times = {
-            uid: set(group[time_col].tolist())
-            for uid, group in one_step_pd.groupby(id_col, observed=True)
-        }
-        dynamic = self.ts._future_input_cols
+        # series are matched to the fitted ones by value; unknown ids are skipped
+        has_value_all = pd.MultiIndex.from_frame(train_pd[[id_col, time_col]]).isin(
+            pd.MultiIndex.from_frame(one_step_pd)
+        )
+        if len(train_pd) and not train_pd[id_col].isin(one_step_pd[id_col]).any():
+            raise ValueError(
+                f"`train_df['{id_col}']` must have the dtype used in `fit` and hold "
+                f"its ids (got {train_df[id_col].dtype}, "
+                f"expected {self.fcst_fitted_values_[id_col].dtype})."
+            )
+        _warn("Computing recursive fitted values for h>1 on demand can be slow.")
         x_cols = [id_col, time_col, *dynamic]
         obs_cols = [id_col, time_col, target_col, *dynamic]
-        key_statics = [
-            c for c in self.ts._key_cols if c in self.ts.static_features_.columns
-        ]
         model_names = list(self.models_.keys())
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(self.ts.static_features_, pd.DataFrame):
-            static_features_pd = self.ts.static_features_.copy(deep=True)
+            static_features_pd = self.ts.static_features_
         else:
             static_features_pd = self.ts.static_features_.to_pandas()
+        statics_by_id = {
+            uid: g.reset_index(drop=True)
+            for uid, g in static_features_pd.groupby(id_col, observed=True)
+        }
 
-        rows = []
+        parts = []
         for uid, group in train_pd.groupby(id_col, observed=True):
-            group = group.sort_values(time_col).reset_index(drop=True)
-            valid_uid_times = valid_one_step_times.get(uid, set())
-            if not valid_uid_times:
-                continue
-
-            valid_origins = []
-            for origin_idx in range(len(group) - h):
-                first_fcst_time = group.iloc[origin_idx + 1][time_col]
-                if first_fcst_time not in valid_uid_times:
-                    continue
-                valid_origins.append(origin_idx)
+            # every step needs a one-step value: a dynamic key can send a step
+            # to a bucket whose feature is still NaN
+            has_value = has_value_all[group.index]
+            n_origins = max(len(group) - h, 0)
+            ok = np.ones(n_origins, dtype=bool)
+            for k in range(1, h + 1):
+                ok &= has_value[k : k + n_origins]
+            valid_origins = np.flatnonzero(ok).tolist()
             if not valid_origins:
                 continue
 
             # Fit once on the first valid origin and then move through origins with updates.
             first_origin = valid_origins[0]
             hist = group.iloc[: first_origin + 1]
-            hist = hist[[id_col, time_col, target_col, *key_statics, *dynamic]]
             # a one-series instance wearing the parent's statics and feature
             # order; `hist` only carries the static key columns
             temp_ts = self.ts._clone_warm(
                 hist, static_features=[id_col, *key_statics], non_feature_cols=None
             )
-            temp_ts.static_features_ = static_features_pd[
-                static_features_pd[id_col].eq(uid)
-            ].reset_index(drop=True)
+            temp_ts.static_features_ = statics_by_id[uid]
             temp_ts.static_features = self.ts.static_features
             temp_ts.features_order_ = list(self.ts.features_order_)
 
             obs_frame = group[obs_cols]
             current_origin = first_origin
+            preds_last: Dict[str, list] = {m: [] for m in model_names}
             for origin_idx in valid_origins:
                 if origin_idx > current_origin:
                     # Advance the state to the current origin with observed values.
-                    for update_idx in range(current_origin + 1, origin_idx + 1):
-                        temp_ts.update(obs_frame.iloc[[update_idx]])
+                    temp_ts.update(obs_frame.iloc[current_origin + 1 : origin_idx + 1])
                     current_origin = origin_idx
 
                 future = group.iloc[origin_idx + 1 : origin_idx + h + 1]
-                if future.shape[0] < h:
-                    continue
                 X_df = future[x_cols] if dynamic else None
                 preds = temp_ts.predict(models=self.models_, horizon=h, X_df=X_df)
-                pred_last = preds.iloc[-1]
-                target_idx = origin_idx + h
-                row = {
-                    id_col: group.iloc[target_idx, group.columns.get_loc(id_col)],
-                    time_col: group.iloc[target_idx, group.columns.get_loc(time_col)],
-                    target_col: group.iloc[
-                        target_idx, group.columns.get_loc(target_col)
-                    ],
-                    "h": h,
-                }
                 for model_name in model_names:
-                    row[model_name] = pred_last[model_name]
-                rows.append(row)
+                    preds_last[model_name].append(preds[model_name].iloc[-1])
 
-        cols = [id_col, time_col, target_col, "h", *model_names]
-        if not rows:
+            targets = np.asarray(valid_origins) + h
+            part = group.iloc[targets][[id_col, time_col, target_col]]
+            part = part.assign(h=h, **preds_last)
+            parts.append(part)
+
+        if not parts:
+            cols = [id_col, time_col, target_col, "h", *model_names]
             return pd.DataFrame(columns=cols)
-        result = pd.DataFrame(rows)[cols]
-        result = result.sort_values([id_col, time_col]).reset_index(drop=True)
-        return result
+        return pd.concat(parts, ignore_index=True)
 
     @_stage("fit")
     def fit(
@@ -1517,9 +1535,6 @@ class MLForecast:
                         "On-demand recursive fitted values for `h>1` are not supported when using "
                         f"pooled lag transforms whose bucket_by doesn't include '{self.ts.id_col}'."
                     )
-                _warn(
-                    "Computing recursive fitted values for h>1 on demand can be slow."
-                )
                 res_pd = self._compute_recursive_fitted_values_on_demand(
                     h, train_df=train_df
                 )
@@ -1528,6 +1543,15 @@ class MLForecast:
                     res = res_pd
                 else:
                     res = pl.from_pandas(res_pd)
+                # match h=1's dtypes, which the pandas round trip loses
+                id_col, time_col = self.ts.id_col, self.ts.time_col
+                for col in (id_col, time_col, self.ts.target_col, *self.models_):
+                    dtype = self.fcst_fitted_values_[col].dtype
+                    if res[col].dtype != dtype:
+                        res = ufp.assign_columns(res, col, ufp.cast(res[col], dtype))
+                        # the rows are sorted by the ids' pandas dtype
+                        if col == id_col:
+                            res = ufp.sort(res, [id_col, time_col])
         if "h" not in res.columns:
             res = ufp.assign_columns(res, "h", np.int64(h))
         res = _ensure_h_int64(res)
