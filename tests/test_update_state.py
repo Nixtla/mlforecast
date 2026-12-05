@@ -7,6 +7,7 @@ recursive predict loop has to advance it explicitly (issue #726).
 
 import copy
 import operator
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -473,3 +474,150 @@ def test_target_transform_partial_update_rolls_back(
             expected_preds.to_pandas(),
         )
     pd.testing.assert_frame_equal(actual_preds, expected_preds)
+
+
+def _assert_no_remap_warnings(caught):
+    remaps = [
+        w
+        for w in caught
+        if issubclass(w.category, pl.exceptions.CategoricalRemappingWarning)
+    ]
+    assert not remaps, [str(w.message) for w in remaps]
+
+
+@pytest.mark.filterwarnings("ignore::polars.exceptions.CategoricalRemappingWarning")
+def test_categorical_update_of_a_subset_of_series():
+    """Updating only some series with categorical ids (#832 follow-up)."""
+    full = _series({"a": 12, "b": 10})
+    is_train = full["ds"] < START + pd.Timedelta(days=10)
+    preds = []
+    for df in (full, full.astype({"unique_id": "category"})):
+        fcst = MLForecast(
+            freq="1d",
+            models=[LinearRegression()],
+            lags=[1],
+            lag_transforms={1: [ExpandingMean()]},
+        )
+        fcst.fit(pl.from_pandas(df[is_train]))
+        # only "a" has rows after the training end
+        fcst.update(pl.from_pandas(df[~is_train]))
+        preds.append(fcst.predict(1))
+    ids = preds[1]["unique_id"]
+    assert ids.dtype == pl.Categorical
+    assert ids.cast(pl.String).to_list() == ["a", "b"]
+    np.testing.assert_allclose(
+        preds[1]["LinearRegression"].to_numpy(),
+        preds[0]["LinearRegression"].to_numpy(),
+    )
+
+
+def test_polars_categorical_update_sorts_new_series():
+    train = pl.from_pandas(_series({"m": 10}))
+    new = pl.from_pandas(_series({"z": 3, "y": 3}))
+    new = new.with_columns(pl.col("ds") + pl.duration(days=10))
+    uids = []
+    for dtype in (pl.String, pl.Categorical):
+        fcst = MLForecast(freq="1d", models=[LinearRegression()], lags=[1])
+        fcst.fit(train.with_columns(pl.col("unique_id").cast(dtype)))
+        fcst.update(new.with_columns(pl.col("unique_id").cast(dtype)))
+        uids.append(fcst.ts.uids.cast(pl.String).to_list())
+    assert uids[1] == uids[0] == ["m", "y", "z"]
+
+
+def test_polars_lexical_categorical_update_keeps_ordering():
+    lexical = pl.Categorical("lexical")
+    train = pl.from_pandas(_series({"id_0": 10, "id_1": 10, "id_2": 10}))
+    new = pl.from_pandas(_series({"id_10": 3}))
+    new = new.with_columns(pl.col("ds") + pl.duration(days=10))
+    # a static per series, so statics stacked out of uids order change the preds
+    brand = {"id_0": 0.0, "id_1": 100.0, "id_2": 200.0, "id_10": 1000.0}
+    train, new = (
+        df.with_columns(pl.col("unique_id").replace_strict(brand).alias("brand"))
+        for df in (train, new)
+    )
+    preds = []
+    for dtype in (pl.String, lexical):
+        fcst = MLForecast(freq="1d", models=[LinearRegression()], lags=[1])
+        fcst.fit(
+            train.with_columns(pl.col("unique_id").cast(dtype)),
+            static_features=["brand"],
+        )
+        fcst.update(new.with_columns(pl.col("unique_id").cast(dtype)))
+        assert fcst.ts.uids.dtype == dtype
+        assert fcst.ts.uids.to_list() == ["id_0", "id_1", "id_10", "id_2"]
+        preds.append(fcst.predict(1)["LinearRegression"].to_numpy())
+    np.testing.assert_allclose(preds[1], preds[0])
+
+
+def test_polars_categorical_update_new_series_keeps_statics_aligned():
+    full = pl.from_pandas(_series({"a": 12, "b": 12, "c": 12}))
+    full = full.with_columns(
+        pl.col("unique_id").replace_strict({"a": 0, "b": 100, "c": 200}).alias("brand")
+    )
+    # a static named like update's old hardcoded row-index column
+    full = full.with_columns(_pos=pl.col("brand") * 2)
+    preds = []
+    for dtype in (pl.String, pl.Categorical):
+        # cast from one frame, so b has a code between a and c
+        df = full.with_columns(pl.col("unique_id").cast(dtype))
+        fcst = MLForecast(freq="1d", models=[LinearRegression()], lags=[1])
+        fcst.fit(
+            df.filter(pl.col("unique_id").cast(pl.String) != "b"),
+            static_features=["brand", "_pos"],
+        )
+        fcst.update(df.filter(pl.col("unique_id").cast(pl.String) == "b"))
+        if dtype == pl.Categorical:
+            # the bug's precondition: uids are not in statics' order
+            assert fcst.ts.uids.cast(pl.String).to_list() == ["a", "c", "b"]
+        pairs = sorted(
+            zip(
+                fcst.ts.uids.cast(pl.String).to_list(),
+                fcst.ts.static_features_["brand"].to_list(),
+                fcst.ts.static_features_["_pos"].to_list(),
+            )
+        )
+        assert pairs == [("a", 0, 0), ("b", 100, 200), ("c", 200, 400)]
+        assert fcst.ts.static_features_["unique_id"].dtype == fcst.ts.uids.dtype
+        preds.append(
+            fcst.predict(1)
+            .sort(pl.col("unique_id").cast(pl.String))["LinearRegression"]
+            .to_numpy()
+        )
+    np.testing.assert_allclose(preds[1], preds[0])
+
+
+def _update_new_series_then_predict(dtype):
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(3, 20))
+    df = pl.DataFrame(
+        {
+            "unique_id": np.repeat(["a", "b", "c"], 20),
+            "ds": np.tile(pd.date_range("2020-01-01", periods=20, freq="D"), 3),
+            "x": x.ravel(),
+            "y": (5 * x + np.array([[0], [10], [20]])).ravel(),
+        }
+    ).with_columns(pl.col("unique_id").cast(dtype))
+    train = df.filter(pl.col("ds") < pd.Timestamp("2020-01-16"))
+    X_df = df.filter(pl.col("ds") == pd.Timestamp("2020-01-16")).select(
+        "unique_id", "ds", x=pl.Series([0.0, 1000.0, -1000.0])
+    )
+    is_b = pl.col("unique_id").cast(pl.String) == "b"
+    fcst = MLForecast(models=LinearRegression(), freq="1d", lags=[1])
+    fcst.fit(train.filter(~is_b), static_features=[])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fcst.update(train.filter(is_b).drop("x"))
+        preds = fcst.predict(1, X_df=X_df)
+    _assert_no_remap_warnings(caught)
+    # Categorical uids keep the encoding order (a, c, b), so compare per id
+    return preds.with_columns(pl.col("unique_id").cast(pl.String)).sort("unique_id")
+
+
+@pytest.mark.parametrize("dtype", [pl.String, pl.Categorical], ids=str)
+def test_update_new_series_then_predict_aligns_x_df(dtype):
+    preds = _update_new_series_then_predict(dtype)
+    by_id = dict(zip(preds["unique_id"], preds["LinearRegression"]))
+    # x drives the forecast: b got x=1000 and c got x=-1000
+    assert by_id["b"] > by_id["a"] > by_id["c"]
+    expected = _update_new_series_then_predict(pl.String)
+    assert preds.equals(expected)

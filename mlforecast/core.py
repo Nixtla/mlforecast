@@ -348,6 +348,63 @@ def _to_native_index(values, *, df):
     return pl_Series(values)
 
 
+def _uid_positions(ids, uids, name: str = "ids") -> np.ndarray:
+    """Position of each of `ids` in `uids` (-1 if absent), matched by value.
+
+    Categorical codes are never compared: polars categoricals go through their
+    strings and pandas merges categoricals by value. Ids that can't be compared
+    with `uids` (e.g. ints against strings) raise a ValueError naming `name`.
+    Pandas string categories against int ids don't raise, they match nothing
+    (all -1).
+    """
+    ids = _index_to_series(ids)
+    msg = (
+        f"{name} must have the dtype used in `fit` "
+        f"(got {ids.dtype}, expected {uids.dtype})."
+    )
+    ids = nw.from_native(ids, series_only=True)
+    uids = nw.from_native(_index_to_series(uids), series_only=True)
+    if uids.implementation.is_polars():
+        ids, uids = (
+            s.cast(nw.String) if isinstance(s.dtype, (nw.Categorical, nw.Enum)) else s
+            for s in (ids, uids)
+        )
+    key, row, pos = "__key", "__row", "__pos"
+    lookup = uids.alias(key).to_frame().with_row_index(pos)
+    try:
+        out = (
+            ids.alias(key)
+            .to_frame()
+            .with_row_index(row)
+            .join(lookup, on=key, how="left")
+            .sort(row)
+        )
+    except (TypeError, ValueError) as e:
+        raise ValueError(msg) from e
+    return out[pos].fill_null(-1).to_numpy().astype(np.int64)
+
+
+def _extend_uids(uids, ids, new: np.ndarray):
+    """`uids` plus the `new` values of `ids`, sorted, keeping `uids`' dtype."""
+    unseen = ufp.filter_with_mask(_index_to_series(ids), new)
+    if isinstance(uids, pl_Series) and uids.dtype == pl.Categorical:
+        # one local encoding with the stored ids first; match_if_categorical's
+        # temporary StringCache would give an encoding later joins can't use
+        unseen = unseen.cast(pl.String).unique().sort()
+        return ufp.sort(pl.concat([uids.cast(pl.String), unseen]).cast(uids.dtype))
+    uids, unseen = ufp.match_if_categorical(uids, unseen)
+    if isinstance(uids, pd.Index):
+        return uids.append(pd.Index(unseen.unique())).sort_values().rename(uids.name)
+    try:
+        return ufp.sort(pl.concat([uids, unseen.unique()]))
+    except pl.exceptions.SchemaError:
+        raise ValueError(
+            f"Can't add new series with ids of type {unseen.dtype} to series "
+            f"with ids of type {uids.dtype}. Use the fitted id type, and for "
+            "an Enum declare the new ids in it."
+        ) from None
+
+
 class TimeSeries:
     """Utility class for storing and transforming time series data."""
 
@@ -586,7 +643,7 @@ class TimeSeries:
             keep_rows = len(bounded) < len(block) + len(rows)
             state.trim_to_last(max(keep, *bounded), keep_rows=keep_rows)
 
-    def _update_pooled_states(self, df, sizes, values: np.ndarray) -> None:
+    def _update_pooled_states(self, df, counts: np.ndarray, values: np.ndarray) -> None:
         """Fold newly observed timestamps into the bucket aggregates.
 
         Buckets advance one timestamp for every series at once, so an update has
@@ -603,7 +660,6 @@ class TimeSeries:
         states = self._pooled_states
         if not states:
             return
-        counts = np.asarray(sizes["counts"].to_numpy())
         if not counts.any():
             return  # nothing appended
         n_new = int(counts[0])
@@ -2307,13 +2363,20 @@ class TimeSeries:
                     order_col += "_"
                 dates_validation = type(X_df)(
                     {
-                        self.id_col: self.uids,
                         "_start": starts,
                         "_end": ends,
                         order_col: np.arange(len(self.uids)),
                     }
                 )
-                X_df = ufp.join(X_df, dates_validation, on=self.id_col)
+                X_df = ufp.copy_if_pandas(X_df, deep=False)
+                X_df = ufp.assign_columns(
+                    X_df,
+                    order_col,
+                    _uid_positions(
+                        X_df[self.id_col], self.uids, f"`X_df['{self.id_col}']`"
+                    ),
+                )
+                X_df = ufp.join(X_df, dates_validation, on=order_col)
                 mask = ufp.between(X_df[self.time_col], X_df["_start"], X_df["_end"])
                 X_df = ufp.filter_with_mask(X_df, mask)
                 if X_df.shape[0] < expected_rows_X:
@@ -2383,11 +2446,16 @@ class TimeSeries:
             ts = cloudpickle.load(f)
         return ts
 
-    def _validate_new_df(self, df: DataFrame) -> None:
+    def _validate_new_df(self, df: DataFrame, uids) -> None:
         from .data_validation import validate_update_df
 
         validate_update_df(
-            df, self.id_col, self.time_col, self.uids, self.last_dates, self.freq
+            df,
+            self.id_col,
+            self.time_col,
+            uids,
+            self.last_dates,
+            self.freq,
         )
 
     def update(self, df: DataFrame, validate_new_data: bool = False) -> None:
@@ -2399,37 +2467,43 @@ class TimeSeries:
         """
         validate_format(df, self.id_col, self.time_col, self.target_col)
         _validate_no_null_times(df, self.time_col)
-        uids = _index_to_series(self.uids)
-        uids, new_ids = ufp.match_if_categorical(uids, df[self.id_col])
+        if ufp.is_none(df[self.id_col]).any():
+            raise ValueError(f"{self.id_col} column contains null values.")
+        # series are matched to `uids` by value and everything below is keyed
+        # by their position in it, so no step depends on how ids sort or encode
+        uids = self.uids
+        stored = np.arange(len(uids))
+        pos = _uid_positions(df[self.id_col], uids, f"`df['{self.id_col}']`")
+        if (pos < 0).any():
+            uids = _extend_uids(uids, df[self.id_col], pos < 0)
+            stored = _uid_positions(self.uids, uids)
+            pos = _uid_positions(df[self.id_col], uids)
+        n_series = len(uids)
+        key = nw.generate_temporary_column_name(8, df.columns)
         df = ufp.copy_if_pandas(df, deep=False)
-        df = ufp.assign_columns(df, self.id_col, new_ids)
-        df = ufp.sort(df, by=[self.id_col, self.time_col])
+        df = ufp.assign_columns(df, key, pos)
+        df = ufp.sort(df, by=[key, self.time_col])
+        pos = df[key].to_numpy()
+        # the ids take uids' dtype and encoding, as the stored series have
+        df = ufp.assign_columns(df, self.id_col, ufp.take_rows(uids, pos))
         values = df[self.target_col].to_numpy()
         values = values.astype(self.ga.data.dtype, copy=False)
         self._check_aligned_ends()
         if validate_new_data:
-            self._validate_new_df(df=df)
+            self._validate_new_df(
+                df=ufp.drop_columns(df, key), uids=ufp.take_rows(uids, stored)
+            )
         else:
-            ids = df[self.id_col].to_numpy()
             times = df[self.time_col].to_numpy()
-            if ((ids[1:] == ids[:-1]) & (times[1:] == times[:-1])).any():
+            if ((pos[1:] == pos[:-1]) & (times[1:] == times[:-1])).any():
                 raise ValueError("Update has duplicate rows for an id and timestamp.")
         if self._pooled_states:
-            uids_nw = nw.from_native(_index_to_series(uids), series_only=True).alias(
-                "_uid"
-            )
-            new_ids_nw = nw.from_native(
-                _index_to_series(new_ids), series_only=True
-            ).alias("_uid")
-            expected_count = nw.concat(
-                [uids_nw.to_frame(), new_ids_nw.to_frame()], how="vertical"
-            )["_uid"].n_unique()
             counts = (
                 nw.from_native(df, eager_only=True)
                 .group_by(self.time_col)
-                .agg(nw.col(self.id_col).n_unique().alias("_n_ids"))
+                .agg(nw.col(key).n_unique().alias("_n_ids"))
             )
-            if counts.filter(nw.col("_n_ids") != expected_count).shape[0] > 0:
+            if counts.filter(nw.col("_n_ids") != n_series).shape[0] > 0:
                 raise ValueError(
                     "Pooled lag transforms require updates to include all series for each timestamp."
                 )
@@ -2439,15 +2513,9 @@ class TimeSeries:
                     f"Pooled key column(s) {missing} must be provided in the "
                     "update frame."
                 )
-        id_counts = ufp.counts_by_id(df, self.id_col)
-        try:
-            sizes = ufp.join(uids, id_counts, on=self.id_col, how="outer_coalesce")
-        except (KeyError, ValueError):
-            # pandas raises key error, polars before coalesce raises value error
-            sizes = ufp.join(uids, id_counts, on=self.id_col, how="outer")
-        sizes = ufp.fill_null(sizes, {"counts": 0})
-        sizes = ufp.sort(sizes, by=self.id_col)
-        new_groups = ~ufp.is_in(sizes[self.id_col], uids)
+        appended_counts = np.bincount(pos, minlength=n_series).astype(np.int64)
+        new_groups = np.ones(n_series, dtype=bool)
+        new_groups[stored] = False
         if new_groups.any():
             if self.target_transforms is not None:
                 raise ValueError("Can not update target_transforms with new series.")
@@ -2456,18 +2524,17 @@ class TimeSeries:
                 raise ValueError(
                     f"New series must include their static features: {missing}."
                 )
-        last_dates = ufp.group_by_agg(df, self.id_col, {self.time_col: "max"})
-        last_dates = ufp.join(sizes, last_dates, on=self.id_col, how="left")
-        curr_last_dates = type(df)({self.id_col: uids, "_curr": self.last_dates})
-        last_dates = ufp.join(last_dates, curr_last_dates, on=self.id_col, how="left")
+        last_dates = type(df)({key: np.arange(n_series)})
+        new_last = ufp.group_by_agg(df, key, {self.time_col: "max"})
+        last_dates = ufp.join(last_dates, new_last, on=key, how="left")
+        curr_last_dates = type(df)({key: stored, "_curr": self.last_dates})
+        last_dates = ufp.join(last_dates, curr_last_dates, on=key, how="left")
         last_dates = ufp.fill_null(last_dates, {self.time_col: last_dates["_curr"]})
-        last_dates = ufp.sort(last_dates, by=self.id_col)
+        last_dates = ufp.sort(last_dates, by=key)
+        df = ufp.drop_columns(df, key)
         prev = (self.uids, self.last_dates, self.static_features_, self.ga)
         lag_snaps = self._lag_transform_snapshots()
         tfm_snaps = []
-        # the outer join above can make the sizes float, which the offset
-        # arithmetic in _advance_lag_transform_states needs as integers
-        appended_counts = sizes["counts"].to_numpy().astype(np.int64)
         try:
             if self.target_transforms is not None:
                 if self._has_ga_target_tfms():
@@ -2485,34 +2552,33 @@ class TimeSeries:
                         transformed = tfm.update(transformed)
                     values = transformed[self.target_col].to_numpy()
             self.last_dates = ufp.cast(last_dates[self.time_col], self.last_dates.dtype)
-            self.uids = ufp.sort(sizes[self.id_col])
-            self.uids = _to_native_index(self.uids, df=df)
             self.last_dates = _to_native_index(self.last_dates, df=df)
+            self.uids = uids
             if new_groups.any():
-                new_ids = ufp.filter_with_mask(sizes[self.id_col], new_groups)
-                new_ids_df = ufp.filter_with_mask(
-                    df, ufp.is_in(df[self.id_col], new_ids)
-                )
-                new_ids_counts = ufp.counts_by_id(new_ids_df, self.id_col)
-                new_statics = ufp.take_rows(
-                    new_ids_df, new_ids_counts["counts"].to_numpy().cumsum() - 1
-                )
+                # statics are paired with uids by position: the stored rows and
+                # each new series' last row, gathered into uids order
+                new_pos = np.flatnonzero(new_groups)
+                ends = np.cumsum(appended_counts) - 1
+                new_statics = ufp.take_rows(df, ends[new_pos])
                 new_statics = new_statics[self.static_features_.columns]
-                self.static_features_ = ufp.vertical_concat(
-                    [self.static_features_, new_statics]
+                old_statics = ufp.copy_if_pandas(self.static_features_, deep=False)
+                old_statics = ufp.assign_columns(
+                    old_statics, self.id_col, ufp.take_rows(uids, stored)
                 )
-                self.static_features_ = ufp.sort(self.static_features_, self.id_col)
-            new_groups_mask = new_groups.to_numpy()
+                statics = ufp.vertical_concat([old_statics, new_statics])
+                take = np.argsort(np.concatenate([stored, new_pos]))
+                statics = ufp.take_rows(statics, take)
+                self.static_features_ = ufp.drop_index_if_pandas(statics)
             prev_ga = self.ga
             self.ga = self.ga.append_several(
                 new_sizes=appended_counts.astype(np.int32),
                 new_values=values,
-                new_groups=new_groups_mask,
+                new_groups=new_groups,
             )
             self._advance_lag_transform_states(
-                prev_ga, appended_counts, values, new_groups_mask
+                prev_ga, appended_counts, values, new_groups
             )
-            self._update_pooled_states(df, sizes, values)
+            self._update_pooled_states(df, appended_counts, values)
         except BaseException:
             self.uids, self.last_dates, self.static_features_, self.ga = prev
             self._restore_lag_transforms(lag_snaps)
