@@ -33,7 +33,12 @@ REPEATS = int(os.environ.get("MLF_PERF_REPEATS", 3))
 H = 14
 PREDICT_CALLS = 100
 # direct trains a model per horizon, so it needs fewer series to take long enough
-CONFIGS = {"recursive": N_SERIES, "direct": N_SERIES // 2, "polars": N_SERIES}
+CONFIGS = {
+    "recursive": N_SERIES,
+    "direct": N_SERIES // 3,
+    "polars": N_SERIES,
+    "polars_direct": N_SERIES // 3,
+}
 _LIBC = ctypes.CDLL("libc.so.6")
 
 
@@ -59,7 +64,7 @@ def _data(name, n_series):
     from utilsforecast.data import generate_series
 
     df = generate_series(n_series, freq="D", min_length=500, max_length=1_000)
-    return pl.from_pandas(df) if name == "polars" else df
+    return pl.from_pandas(df) if name.startswith("polars") else df
 
 
 def _forecaster(name):
@@ -69,7 +74,7 @@ def _forecaster(name):
     from mlforecast.lag_transforms import ExpandingMean, RollingMean
     from mlforecast.target_transforms import Differences, LocalStandardScaler
 
-    polars = name == "polars"
+    polars = name.startswith("polars")
     return MLForecast(
         models=[LinearRegression()],
         freq="1d" if polars else "D",
@@ -84,7 +89,7 @@ def _phases(name, df):
     from mlforecast.utils import PredictionIntervals
 
     fcst = _forecaster(name)
-    extra = {"max_horizon": H} if name == "direct" else {}
+    extra = {"max_horizon": H} if name.endswith("direct") else {}
 
     def predict():
         for _ in range(PREDICT_CALLS):
