@@ -1179,20 +1179,9 @@ class MLForecast:
             f"(got {train_df[time_col].dtype}, "
             f"expected {self.fcst_fitted_values_[time_col].dtype})."
         )
-        got_tz, expected_tz = getattr(got, "tz", None), getattr(expected, "tz", None)
-        times = train_pd[time_col]
         # int -> datetime reads ns since 1970; float -> int truncates
         if (
-            (got_tz is None) != (expected_tz is None)
-            or (
-                got_tz is not None
-                and str(got_tz) != str(expected_tz)
-                # the same zone can come from different tz libraries
-                and not (
-                    times.dt.tz_convert(expected_tz).dt.tz_localize(None)
-                    == times.dt.tz_localize(None)
-                ).all()
-            )
+            str(getattr(got, "tz", None)) != str(getattr(expected, "tz", None))
             or pd.api.types.is_datetime64_any_dtype(got)
             != pd.api.types.is_datetime64_any_dtype(expected)
             or pd.api.types.is_float_dtype(got) != pd.api.types.is_float_dtype(expected)
@@ -1225,13 +1214,8 @@ class MLForecast:
         train_pd = train_pd.take(order).reset_index(drop=True)
         # take fit's id dtype and categories
         train_pd[id_col] = uids.take(uid_pos)
-        has_value_all = (
-            train_pd[[id_col, time_col]]
-            .merge(
-                one_step_pd.assign(_has_value=True), on=[id_col, time_col], how="left"
-            )["_has_value"]
-            .notna()
-            .to_numpy()
+        has_value_all = pd.MultiIndex.from_frame(train_pd[[id_col, time_col]]).isin(
+            pd.MultiIndex.from_frame(one_step_pd)
         )
         _warn("Computing recursive fitted values for h>1 on demand can be slow.")
         x_cols = [id_col, time_col, *dynamic]
@@ -1287,9 +1271,11 @@ class MLForecast:
                     preds_last[model_name].append(preds[model_name].iloc[-1])
 
             targets = valid_origins + h
-            part = group.iloc[targets][[id_col, time_col, target_col]]
-            part = part.assign(**preds_last, h=h)
-            parts.append(part)
+            part = {
+                c: group[c].iloc[targets].reset_index(drop=True)
+                for c in (id_col, time_col, target_col)
+            }
+            parts.append(pd.DataFrame({**part, **preds_last, "h": h}))
 
         if not parts:
             cols = [id_col, time_col, target_col, *model_names, "h"]
@@ -1587,7 +1573,8 @@ class MLForecast:
                 id_col, time_col = self.ts.id_col, self.ts.time_col
                 for col in (id_col, time_col, self.ts.target_col, *self.models_):
                     dtype = self.fcst_fitted_values_[col].dtype
-                    if res[col].dtype != dtype:
+                    # some polars versions compare categoricals ignoring ordering
+                    if isinstance(res, pl_DataFrame) or res[col].dtype != dtype:
                         res = ufp.assign_columns(res, col, ufp.cast(res[col], dtype))
         if "h" not in res.columns:
             res = ufp.assign_columns(res, "h", np.int64(h))

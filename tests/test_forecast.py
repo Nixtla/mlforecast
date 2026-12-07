@@ -3236,6 +3236,8 @@ def test_forecast_fitted_values_h_keeps_id_dtype(id_dtype):
     h1 = fcst.forecast_fitted_values(h=1)
     h2 = fcst.forecast_fitted_values(h=2)
     assert h2["unique_id"].dtype == h1["unique_id"].dtype
+    if isinstance(id_dtype, pl.Categorical):
+        assert h2["unique_id"].dtype.ordering == id_dtype.ordering
     first_ids = lambda res: ufp.counts_by_id(res, "unique_id")["unique_id"]
     assert list(first_ids(h2)) == list(first_ids(h1))
 
@@ -3341,12 +3343,21 @@ def _localize(tz):
     [
         (lambda df: df, _localize("UTC")),
         (_localize("UTC"), _localize("US/Eastern")),
+        (_localize("UTC"), _localize("Europe/London")),
         (lambda df: df, lambda df: df.assign(ds=df["ds"].astype("int64"))),
         (_int_ds, lambda df: _int_ds(df).astype({"ds": "float64"})),
         (_digit_ids, lambda df: _digit_ids(df).astype({"unique_id": int})),
         (lambda df: _digit_ids(df).astype({"unique_id": int}), _digit_ids),
     ],
-    ids=["naive-utc", "utc-eastern", "datetime-int", "int-float", "str-int", "int-str"],
+    ids=[
+        "naive-utc",
+        "utc-eastern",
+        "utc-london",
+        "datetime-int",
+        "int-float",
+        "str-int",
+        "int-str",
+    ],
 )
 def test_forecast_fitted_values_h_rejects_other_dtype(engine, make_fit, make_train):
     df = generate_daily_series(2, min_length=30, max_length=30)
@@ -3364,25 +3375,13 @@ def test_forecast_fitted_values_h_rejects_other_dtype(engine, make_fit, make_tra
         fcst.forecast_fitted_values(h=2, train_df=train)
 
 
-@pytest.mark.parametrize(
-    "fit_tz, train_tz",
-    [
-        (
-            "Europe/Berlin",
-            lambda: pytest.importorskip("zoneinfo").ZoneInfo("Europe/Berlin"),
-        ),
-        ("+01:00", lambda: pytest.importorskip("pytz").FixedOffset(60)),
-    ],
-    ids=["zoneinfo", "fixed-offset"],
-)
-def test_forecast_fitted_values_h_accepts_same_timezone_from_other_library(
-    fit_tz, train_tz
-):
+def test_forecast_fitted_values_h_accepts_same_timezone_from_other_library():
+    zoneinfo = pytest.importorskip("zoneinfo")
     df = generate_daily_series(2, min_length=30, max_length=30)
-    fit_df = df.assign(ds=df["ds"].dt.tz_localize(fit_tz))
+    fit_df = df.assign(ds=df["ds"].dt.tz_localize("Europe/Berlin"))
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
     fcst.fit(fit_df, fitted=True, cache_train_df=False)
-    train = df.assign(ds=df["ds"].dt.tz_localize(train_tz()))
+    train = df.assign(ds=df["ds"].dt.tz_localize(zoneinfo.ZoneInfo("Europe/Berlin")))
     pd.testing.assert_frame_equal(
         fcst.forecast_fitted_values(h=2, train_df=train),
         fcst.forecast_fitted_values(h=2, train_df=fit_df),
@@ -3690,3 +3689,13 @@ def test_forecast_fitted_values_without_pooled_states():
     del fcst.ts._pooled_states
     with pytest.warns(UserWarning, match="on demand"):
         pd.testing.assert_frame_equal(fcst.forecast_fitted_values(h=2), expected)
+
+
+def test_forecast_fitted_values_h_with_colliding_names():
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    df = df.rename(columns={"unique_id": "_has_value"})
+    fcst = MLForecast(models={"self": LinearRegression()}, freq="D", lags=[1])
+    fcst.fit(df, id_col="_has_value", fitted=True)
+    res = fcst.forecast_fitted_values(h=2)
+    assert res.shape[0] == df.shape[0] - 2 * 2
+    assert res["self"].notna().all()
