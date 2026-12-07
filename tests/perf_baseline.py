@@ -25,6 +25,8 @@ os.environ.update(
         "1",
     )
 )
+# polars' jemalloc returns freed memory on a timer, which made its peak RSS vary
+os.environ["_RJEM_MALLOC_CONF"] = "dirty_decay_ms:0,muzzy_decay_ms:0"
 
 N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 6_000))
 REPEATS = int(os.environ.get("MLF_PERF_REPEATS", 3))
