@@ -1547,7 +1547,22 @@ class MLForecast:
                 id_col, time_col = self.ts.id_col, self.ts.time_col
                 for col in (id_col, time_col, self.ts.target_col, *self.models_):
                     dtype = self.fcst_fitted_values_[col].dtype
-                    if res[col].dtype != dtype:
+                    res_dtype = res[col].dtype
+                    both_cat = isinstance(dtype, pd.CategoricalDtype) and isinstance(
+                        res_dtype, pd.CategoricalDtype
+                    )
+                    # unordered pandas categoricals compare equal regardless of order
+                    if both_cat and not res_dtype.categories.equals(dtype.categories):
+                        res = ufp.assign_columns(
+                            res,
+                            col,
+                            res[col].cat.set_categories(
+                                dtype.categories, ordered=dtype.ordered
+                            ),
+                        )
+                        if col == id_col:
+                            res = ufp.sort(res, [id_col, time_col])
+                    elif res_dtype != dtype:
                         res = ufp.assign_columns(res, col, ufp.cast(res[col], dtype))
                         # the rows are sorted by the ids' pandas dtype
                         if col == id_col:

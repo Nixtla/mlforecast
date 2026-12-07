@@ -3430,6 +3430,26 @@ def test_forecast_fitted_values_h_int_ids_vs_int_categories(
     pd.testing.assert_frame_equal(got, expected)
 
 
+@pytest.mark.parametrize("subset", [False, True])
+def test_forecast_fitted_values_h_keeps_fit_category_order(subset):
+    df = generate_daily_series(3, min_length=30, max_length=30)
+    fit_df = df.astype({"unique_id": str}).astype(
+        {"unique_id": pd.CategoricalDtype(["id_2", "id_0", "id_1"])}
+    )
+    train = df.astype({"unique_id": str})
+    if subset:
+        train = train[train["unique_id"] != "id_0"]
+    train = train.astype({"unique_id": "category"})
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    expected = fcst.forecast_fitted_values(h=2, train_df=fit_df)
+    if subset:
+        expected = expected[expected["unique_id"] != "id_0"].reset_index(drop=True)
+    got = fcst.forecast_fitted_values(h=2, train_df=train)
+    assert list(got["unique_id"].cat.categories) == ["id_2", "id_0", "id_1"]
+    pd.testing.assert_frame_equal(got, expected)
+
+
 def test_non_feature_cols_forecast_fitted_values_with_static(aux_cols_series):
     # the per-series history there has no static columns
     statics = _statics(aux_cols_series)
