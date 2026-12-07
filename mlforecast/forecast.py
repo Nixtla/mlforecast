@@ -1164,36 +1164,75 @@ class MLForecast:
             ).to_pandas()
 
         got, expected = train_pd[time_col].dtype, one_step_pd[time_col].dtype
+        # only pyarrow timestamps have a unit and a zone; dates are cast below
+        if isinstance(got, pd.ArrowDtype) and hasattr(got.pyarrow_dtype, "tz"):
+            # pyarrow's tz_localize(None) keeps UTC wall times
+            pa_type = got.pyarrow_dtype
+            got = (
+                pd.DatetimeTZDtype(pa_type.unit, pa_type.tz)
+                if pa_type.tz
+                else np.dtype(f"datetime64[{pa_type.unit}]")
+            )
+            train_pd = train_pd.astype({time_col: got})
         msg = (
             f"`train_df['{time_col}']` must have the dtype used in `fit` "
             f"(got {train_df[time_col].dtype}, "
             f"expected {self.fcst_fitted_values_[time_col].dtype})."
         )
+        got_tz, expected_tz = getattr(got, "tz", None), getattr(expected, "tz", None)
+        times = train_pd[time_col]
         # int -> datetime reads ns since 1970; float -> int truncates
         if (
-            str(getattr(got, "tz", None)) != str(getattr(expected, "tz", None))
+            (got_tz is None) != (expected_tz is None)
+            or (
+                got_tz is not None
+                and str(got_tz) != str(expected_tz)
+                # the same zone can come from different tz libraries
+                and not (
+                    times.dt.tz_convert(expected_tz).dt.tz_localize(None)
+                    == times.dt.tz_localize(None)
+                ).all()
+            )
             or pd.api.types.is_datetime64_any_dtype(got)
             != pd.api.types.is_datetime64_any_dtype(expected)
             or pd.api.types.is_float_dtype(got) != pd.api.types.is_float_dtype(expected)
         ):
             raise ValueError(msg)
-        train_pd = train_pd.sort_values([id_col, time_col]).reset_index(drop=True)
+        uids = self.ts.uids
+        if not isinstance(uids, pd.Index):
+            uids = pd.Index(uids.to_pandas())
+        uid_pos = uids.get_indexer(train_pd[id_col])
+        known = uid_pos >= 0
         if got != expected:
             try:
                 train_pd[time_col] = train_pd[time_col].astype(expected)
             except Exception as e:
                 raise ValueError(msg) from e
-
         # series are matched to the fitted ones by value; unknown ids are skipped
-        has_value_all = pd.MultiIndex.from_frame(train_pd[[id_col, time_col]]).isin(
-            pd.MultiIndex.from_frame(one_step_pd)
-        )
-        if len(train_pd) and not train_pd[id_col].isin(one_step_pd[id_col]).any():
+        if len(train_pd) and not known.any():
             raise ValueError(
-                f"`train_df['{id_col}']` must have the dtype used in `fit` and hold "
-                f"its ids (got {train_df[id_col].dtype}, "
+                f"`train_df['{id_col}']` holds none of the ids seen in `fit`; check "
+                f"that it has the dtype used in `fit` (got {train_df[id_col].dtype}, "
                 f"expected {self.fcst_fitted_values_[id_col].dtype})."
             )
+        if not known.all():
+            train_pd = train_pd[known]
+            uid_pos = uid_pos[known]
+        # follow fit's series order, whatever order train_df's encoding has
+        order = train_pd[time_col].argsort(kind="stable").to_numpy()
+        order = order[np.argsort(uid_pos[order], kind="stable")]
+        uid_pos = uid_pos[order]
+        train_pd = train_pd.take(order).reset_index(drop=True)
+        # take fit's id dtype and categories
+        train_pd[id_col] = uids.take(uid_pos)
+        has_value_all = (
+            train_pd[[id_col, time_col]]
+            .merge(
+                one_step_pd.assign(_has_value=True), on=[id_col, time_col], how="left"
+            )["_has_value"]
+            .notna()
+            .to_numpy()
+        )
         _warn("Computing recursive fitted values for h>1 on demand can be slow.")
         x_cols = [id_col, time_col, *dynamic]
         obs_cols = [id_col, time_col, target_col, *dynamic]
@@ -1203,22 +1242,19 @@ class MLForecast:
             static_features_pd = self.ts.static_features_
         else:
             static_features_pd = self.ts.static_features_.to_pandas()
-        statics_by_id = {
-            uid: g.reset_index(drop=True)
-            for uid, g in static_features_pd.groupby(id_col, observed=True)
-        }
-
+        bounds = np.flatnonzero(np.diff(uid_pos, prepend=-1, append=-1))
         parts = []
-        for uid, group in train_pd.groupby(id_col, observed=True):
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            group = train_pd.iloc[start:end]
             # every step needs a one-step value: a dynamic key can send a step
             # to a bucket whose feature is still NaN
-            has_value = has_value_all[group.index]
+            has_value = has_value_all[start:end]
             n_origins = max(len(group) - h, 0)
-            ok = np.ones(n_origins, dtype=bool)
-            for k in range(1, h + 1):
-                ok &= has_value[k : k + n_origins]
-            valid_origins = np.flatnonzero(ok).tolist()
-            if not valid_origins:
+            # missing[i] counts the steps before i without a one-step value
+            missing = np.concatenate([[0], np.cumsum(~has_value)])
+            ok = missing[h + 1 : h + 1 + n_origins] == missing[1 : 1 + n_origins]
+            valid_origins = np.flatnonzero(ok)
+            if not valid_origins.size:
                 continue
 
             # Fit once on the first valid origin and then move through origins with updates.
@@ -1229,7 +1265,9 @@ class MLForecast:
             temp_ts = self.ts._clone_warm(
                 hist, static_features=[id_col, *key_statics], non_feature_cols=None
             )
-            temp_ts.static_features_ = statics_by_id[uid]
+            temp_ts.static_features_ = static_features_pd.iloc[
+                [uid_pos[start]]
+            ].reset_index(drop=True)
             temp_ts.static_features = self.ts.static_features
             temp_ts.features_order_ = list(self.ts.features_order_)
 
@@ -1248,13 +1286,13 @@ class MLForecast:
                 for model_name in model_names:
                     preds_last[model_name].append(preds[model_name].iloc[-1])
 
-            targets = np.asarray(valid_origins) + h
+            targets = valid_origins + h
             part = group.iloc[targets][[id_col, time_col, target_col]]
-            part = part.assign(h=h, **preds_last)
+            part = part.assign(**preds_last, h=h)
             parts.append(part)
 
         if not parts:
-            cols = [id_col, time_col, target_col, "h", *model_names]
+            cols = [id_col, time_col, target_col, *model_names, "h"]
             return pd.DataFrame(columns=cols)
         return pd.concat(parts, ignore_index=True)
 
@@ -1470,7 +1508,9 @@ class MLForecast:
             level (list of ints or floats, optional): Confidence levels between 0 and 100 for prediction intervals. Defaults to None.
             h (int): Forecast horizon for fitted values. Defaults to 1.
                 For recursive models and ``h>1``, values are computed on demand and are not available
-                when global or grouped lag transforms are configured.
+                when global or grouped lag transforms are configured. A recursive ``h>1`` value is
+                returned only when each of its ``h`` steps has an ``h=1`` fitted value, so with
+                ``dropna=True`` steps whose features are null in ``fit`` are skipped.
             train_df (pandas or polars DataFrame, optional): Training data to use when computing
                 recursive fitted values for ``h>1`` on demand. Pass this to avoid caching a full
                 copy of the training data on the fitted object. Defaults to None.
@@ -1547,26 +1587,8 @@ class MLForecast:
                 id_col, time_col = self.ts.id_col, self.ts.time_col
                 for col in (id_col, time_col, self.ts.target_col, *self.models_):
                     dtype = self.fcst_fitted_values_[col].dtype
-                    res_dtype = res[col].dtype
-                    both_cat = isinstance(dtype, pd.CategoricalDtype) and isinstance(
-                        res_dtype, pd.CategoricalDtype
-                    )
-                    # unordered pandas categoricals compare equal regardless of order
-                    if both_cat and not res_dtype.categories.equals(dtype.categories):
-                        res = ufp.assign_columns(
-                            res,
-                            col,
-                            res[col].cat.set_categories(
-                                dtype.categories, ordered=dtype.ordered
-                            ),
-                        )
-                        if col == id_col:
-                            res = ufp.sort(res, [id_col, time_col])
-                    elif res_dtype != dtype:
+                    if res[col].dtype != dtype:
                         res = ufp.assign_columns(res, col, ufp.cast(res[col], dtype))
-                        # the rows are sorted by the ids' pandas dtype
-                        if col == id_col:
-                            res = ufp.sort(res, [id_col, time_col])
         if "h" not in res.columns:
             res = ufp.assign_columns(res, "h", np.int64(h))
         res = _ensure_h_int64(res)
