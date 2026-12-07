@@ -27,10 +27,11 @@ os.environ.update(
 )
 
 N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 6_000))
-REPEATS = int(os.environ.get("MLF_PERF_REPEATS", 5))
+REPEATS = int(os.environ.get("MLF_PERF_REPEATS", 3))
 H = 14
 PREDICT_CALLS = 100
-CONFIGS = ["recursive", "direct", "polars"]
+# direct trains a model per horizon, so it needs fewer series to take long enough
+CONFIGS = {"recursive": N_SERIES, "direct": N_SERIES // 2, "polars": N_SERIES}
 _LIBC = ctypes.CDLL("libc.so.6")
 
 
@@ -113,7 +114,7 @@ def _keep_min(best, phase, metrics):
 def _child(conn, name):
     for _, run in _phases(name, _data(name, 20)):
         run()
-    df = _data(name, N_SERIES)
+    df = _data(name, CONFIGS[name])
     results = {}
     for _ in range(REPEATS):
         # a fresh forecaster, so every repeat starts from the same state
