@@ -26,10 +26,10 @@ os.environ.update(
     )
 )
 
-N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 3_000))
+N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 6_000))
 REPEATS = int(os.environ.get("MLF_PERF_REPEATS", 5))
 H = 14
-PREDICT_CALLS = 50
+PREDICT_CALLS = 100
 CONFIGS = ["recursive", "direct", "polars"]
 _LIBC = ctypes.CDLL("libc.so.6")
 
