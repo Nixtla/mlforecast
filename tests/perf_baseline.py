@@ -26,7 +26,7 @@ os.environ.update(
     )
 )
 
-N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 1_000))
+N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 3_000))
 REPEATS = int(os.environ.get("MLF_PERF_REPEATS", 5))
 H = 14
 PREDICT_CALLS = 50
@@ -113,10 +113,11 @@ def _keep_min(best, phase, metrics):
 def _child(conn, name):
     for _, run in _phases(name, _data(name, 20)):
         run()
-    phases = _phases(name, _data(name, N_SERIES))
+    df = _data(name, N_SERIES)
     results = {}
     for _ in range(REPEATS):
-        for phase, run in phases:
+        # a fresh forecaster, so every repeat starts from the same state
+        for phase, run in _phases(name, df):
             start_mb = _reset_peak()
             start = time.perf_counter()
             run()

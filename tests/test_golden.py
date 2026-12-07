@@ -7,6 +7,7 @@ intended change to them has to be documented in the 2.0 migration guide.
 """
 
 import os
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -15,6 +16,7 @@ import pytest
 from polars.testing import assert_frame_equal as pl_assert_frame_equal
 from sklearn.linear_model import LinearRegression, Ridge
 from utilsforecast.data import generate_series
+from utilsforecast.feature_engineering import time_features
 
 from mlforecast import MLForecast
 from mlforecast.lag_transforms import ExpandingMean, RollingMean
@@ -26,6 +28,7 @@ UPDATE = os.environ.get("MLF_UPDATE_GOLDEN") == "1"
 H = 7
 LEVEL = [80, 95]
 STATICS = ["static_0", "static_1"]
+FREQ = {"pandas": "D", "polars": "1d"}
 
 
 def _series(engine="pandas"):
@@ -36,33 +39,27 @@ def _series(engine="pandas"):
             n_series=5, freq="D", min_length=60, max_length=100, n_static_features=2
         )
         df["unique_id"] = "id_" + df["unique_id"].astype(str)
-        df["price"] = df["ds"].dt.day.astype("float64")
         df.to_parquet(path, index=False)
     df = pd.read_parquet(path)
-    return pl.from_pandas(df) if engine == "polars" else df
+    if engine == "polars":
+        df = pl.from_pandas(df)
+    # day of month as a future exogenous feature
+    return time_features(df, freq=FREQ[engine], features=["day"], h=H)
 
 
-def _future(fcst):
-    future = fcst.make_future_dataframe(h=H)
-    if isinstance(future, pl.DataFrame):
-        return future.with_columns(price=pl.col("ds").dt.day().cast(pl.Float64))
-    future["price"] = future["ds"].dt.day.astype("float64")
-    return future
-
-
-def _make(freq="D", date_features=("dayofweek", "month"), **kwargs):
+def _make(engine="pandas", **kwargs):
     return MLForecast(
         models={"lr": LinearRegression(), "ridge": Ridge()},
-        freq=freq,
+        freq=FREQ[engine],
         lags=[1, 7],
         lag_transforms={1: [ExpandingMean(), RollingMean(7)], 7: [RollingMean(7)]},
-        date_features=list(date_features),
+        date_features=["weekday" if engine == "polars" else "dayofweek", "month"],
         **kwargs,
     )
 
 
 def _recursive():
-    df = _series()
+    df, future = _series()
     fcst = _make(target_transforms=[Differences([1]), LocalStandardScaler()])
     fcst.fit(
         df,
@@ -71,7 +68,7 @@ def _recursive():
         prediction_intervals=PredictionIntervals(n_windows=3, h=H),
     )
     out = {
-        "predict": fcst.predict(h=H, X_df=_future(fcst), level=LEVEL),
+        "predict": fcst.predict(h=H, X_df=future, level=LEVEL),
         "fitted": fcst.forecast_fitted_values(level=LEVEL),
     }
     out["cv"] = fcst.cross_validation(
@@ -87,17 +84,21 @@ def _recursive():
     return out
 
 
-def _direct():
-    df = _series()
-    fcst = _make(target_transforms=[Differences([1])])
+def _direct(engine="pandas"):
+    df, future = _series(engine)
+    fcst = _make(engine, target_transforms=[Differences([1])])
     intervals = PredictionIntervals(n_windows=2, h=H, method="conformal_error")
     fcst.fit(
         df,
         static_features=STATICS,
         max_horizon=H,
+        fitted=True,
         prediction_intervals=intervals,
     )
-    out = {"predict": fcst.predict(h=H, X_df=_future(fcst), level=[90])}
+    out = {
+        "predict": fcst.predict(h=H, X_df=future, level=[90]),
+        "fitted": fcst.forecast_fitted_values(h=H),
+    }
     out["cv"] = fcst.cross_validation(
         df,
         n_windows=2,
@@ -106,17 +107,18 @@ def _direct():
         refit=False,
         static_features=STATICS,
         max_horizon=H,
+        fitted=True,
         prediction_intervals=intervals,
         level=[90],
     )
+    out["cv_fitted"] = fcst.cross_validation_fitted_values()
     return out
 
 
 def _polars():
-    df = _series("polars")
+    df, future = _series("polars")
     fcst = _make(
-        freq="1d",
-        date_features=["weekday", "month"],
+        "polars",
         target_transforms=[Differences([1]), LocalStandardScaler()],
     )
     fcst.fit(
@@ -126,7 +128,7 @@ def _polars():
         prediction_intervals=PredictionIntervals(n_windows=2, h=H),
     )
     out = {
-        "predict": fcst.predict(h=H, X_df=_future(fcst), level=LEVEL),
+        "predict": fcst.predict(h=H, X_df=future, level=LEVEL),
         "fitted": fcst.forecast_fitted_values(),
     }
     out["cv"] = fcst.cross_validation(
@@ -136,7 +138,12 @@ def _polars():
     return out
 
 
-SCENARIOS = {"recursive": _recursive, "direct": _direct, "polars": _polars}
+SCENARIOS = {
+    "recursive": _recursive,
+    "direct": _direct,
+    "polars": _polars,
+    "polars_direct": partial(_direct, "polars"),
+}
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
