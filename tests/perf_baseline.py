@@ -107,10 +107,10 @@ def _phases(name, df):
     ]
 
 
-def _keep_min(best, phase, metrics):
-    current = best.setdefault(phase, metrics)
-    for metric, value in metrics.items():
-        current[metric] = min(current[metric], value)
+def _add_samples(results, phase, samples):
+    current = results.setdefault(phase, {})
+    for metric, values in samples.items():
+        current.setdefault(metric, []).extend(values)
 
 
 def _child(conn, name):
@@ -126,10 +126,10 @@ def _child(conn, name):
             run()
             seconds = time.perf_counter() - start
             growth = _status_mb("VmHWM") - start_mb
-            _keep_min(
+            _add_samples(
                 results,
                 phase,
-                {"seconds": round(seconds, 4), "growth_mb": round(growth, 1)},
+                {"seconds": [round(seconds, 4)], "growth_mb": [round(growth, 1)]},
             )
     conn.send(results)
     conn.close()
@@ -162,8 +162,8 @@ def main():
         out["configs"] = prev["configs"]
     for name in CONFIGS:
         results = out["configs"].setdefault(name, {})
-        for phase, metrics in _measure(name).items():
-            _keep_min(results, phase, metrics)
+        for phase, samples in _measure(name).items():
+            _add_samples(results, phase, samples)
         print(name, results, file=sys.stderr)
     with open(path, "w") as f:
         json.dump(out, f, indent=1)

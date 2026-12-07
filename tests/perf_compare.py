@@ -9,10 +9,14 @@ than PCT_THRESHOLD, ignoring changes too small to tell apart from noise.
 
 import json
 import os
+import statistics
 import sys
 
 PCT_THRESHOLD = 5.0
 MIN_DELTA = {"seconds": 0.05, "growth_mb": 5.0}
+# the fastest time is the least disturbed by the runner; peak memory has rare
+# outliers in both directions, which the median ignores
+SUMMARY = {"seconds": min, "growth_mb": statistics.median}
 
 
 def _rows(base, pr):
@@ -20,8 +24,9 @@ def _rows(base, pr):
         for phase, metrics in phases.items():
             old_metrics = base["configs"][name][phase]
             cells, flagged = [], False
-            for metric, new in metrics.items():
-                old = old_metrics[metric]
+            for metric, new_samples in metrics.items():
+                old = SUMMARY[metric](old_metrics[metric])
+                new = SUMMARY[metric](new_samples)
                 pct = 100 * (new - old) / old if old else float(new > old) * 100
                 over = pct > PCT_THRESHOLD and new - old > MIN_DELTA[metric]
                 flagged |= over
@@ -33,8 +38,8 @@ def report(base, pr):
     rows = list(_rows(base, pr))
     out = [
         "## fit / predict / cross_validation benchmark",
-        f"{pr['n_series']:,} series, best of {pr['repeats']} runs, "
-        "both sides measured on this runner.",
+        f"{pr['n_series']:,} series, {pr['repeats']} repeats per run. Fastest time "
+        "and median memory of all runs, both sides measured on this runner.",
         "",
         "| config | phase | time (s) | peak RSS growth (MB) |",
         "|---|---|--:|--:|",
