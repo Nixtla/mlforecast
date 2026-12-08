@@ -1162,12 +1162,17 @@ class MLForecast:
 
         got, expected = train_pd[time_col].dtype, one_step_pd[time_col].dtype
         msg = (
-            f"`train_df` doesn't match the ids and times seen in `fit`; check "
-            f"that its `{id_col}` and `{time_col}` columns have the dtypes used in "
-            f"`fit` (got {train_df[id_col].dtype} and {train_df[time_col].dtype}, "
-            f"expected {self.fcst_fitted_values_[id_col].dtype} and "
-            f"{self.fcst_fitted_values_[time_col].dtype})."
+            "No rows of `train_df` match the (id, time) pairs with one-step "
+            "fitted values from `fit`."
         )
+        got_dtypes = [train_df[c].dtype for c in (id_col, time_col)]
+        fit_dtypes = [self.fcst_fitted_values_[c].dtype for c in (id_col, time_col)]
+        if got_dtypes != fit_dtypes:
+            msg += (
+                f" Check that its `{id_col}` and `{time_col}` columns have the "
+                f"dtypes used in `fit` (got {got_dtypes[0]} and {got_dtypes[1]}, "
+                f"expected {fit_dtypes[0]} and {fit_dtypes[1]})."
+            )
         # float -> int truncates
         if pd.api.types.is_float_dtype(got) and not pd.api.types.is_float_dtype(
             expected

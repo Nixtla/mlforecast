@@ -3369,7 +3369,7 @@ def test_forecast_fitted_values_h_rejects_other_dtype(engine, make_fit, make_tra
         lags=[1],
     )
     fcst.fit(fit_df, fitted=True, cache_train_df=False)
-    with pytest.raises(ValueError, match="doesn't match the ids and times"):
+    with pytest.raises(ValueError, match="dtypes used in `fit`"):
         fcst.forecast_fitted_values(h=2, train_df=train)
 
 
@@ -3415,8 +3415,11 @@ def test_forecast_fitted_values_h_ids_seen_in_fit():
     unknown = short.assign(
         unique_id=short["unique_id"].cat.rename_categories(["x", "y"])
     )
-    with pytest.raises(ValueError, match="doesn't match the ids and times"):
+    with pytest.raises(ValueError, match="dtypes used in `fit`"):
         fcst.forecast_fitted_values(h=2, train_df=unknown)
+    shifted = fit_df.assign(ds=fit_df["ds"] + pd.Timedelta(days=365))
+    with pytest.raises(ValueError, match=r"from `fit`\.$"):
+        fcst.forecast_fitted_values(h=2, train_df=shifted)
 
 
 @pytest.mark.parametrize("subset", [False, True])
