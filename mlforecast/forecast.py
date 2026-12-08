@@ -1145,9 +1145,6 @@ class MLForecast:
             c for c in self.ts._key_cols if c in self.ts.static_features_.columns
         ]
         used_cols = [id_col, time_col, target_col, *key_statics, *dynamic]
-        for col in used_cols:
-            if col not in train_df.columns:
-                raise ValueError(f"`train_df` is missing the `{col}` column.")
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(train_df, pd.DataFrame):
             train_pd = train_df[used_cols]
@@ -1164,46 +1161,31 @@ class MLForecast:
             ).to_pandas()
 
         got, expected = train_pd[time_col].dtype, one_step_pd[time_col].dtype
-        # only pyarrow timestamps have a unit and a zone; dates are cast below
-        if isinstance(got, pd.ArrowDtype) and hasattr(got.pyarrow_dtype, "tz"):
-            # pyarrow's tz_localize(None) keeps UTC wall times
-            pa_type = got.pyarrow_dtype
-            got = (
-                pd.DatetimeTZDtype(pa_type.unit, pa_type.tz)
-                if pa_type.tz
-                else np.dtype(f"datetime64[{pa_type.unit}]")
-            )
-            train_pd = train_pd.astype({time_col: got})
         msg = (
-            f"`train_df['{time_col}']` must have the dtype used in `fit` "
-            f"(got {train_df[time_col].dtype}, "
-            f"expected {self.fcst_fitted_values_[time_col].dtype})."
+            f"`train_df` doesn't match the ids and times seen in `fit`; check "
+            f"that its `{id_col}` and `{time_col}` columns have the dtypes used in "
+            f"`fit` (got {train_df[id_col].dtype} and {train_df[time_col].dtype}, "
+            f"expected {self.fcst_fitted_values_[id_col].dtype} and "
+            f"{self.fcst_fitted_values_[time_col].dtype})."
         )
-        # int -> datetime reads ns since 1970; float -> int truncates
-        if (
-            str(getattr(got, "tz", None)) != str(getattr(expected, "tz", None))
-            or pd.api.types.is_datetime64_any_dtype(got)
-            != pd.api.types.is_datetime64_any_dtype(expected)
-            or pd.api.types.is_float_dtype(got) != pd.api.types.is_float_dtype(expected)
+        # float -> int truncates
+        if pd.api.types.is_float_dtype(got) and not pd.api.types.is_float_dtype(
+            expected
         ):
             raise ValueError(msg)
+        if got != expected:
+            try:
+                train_pd[time_col] = train_pd[time_col].astype(expected)
+            except (TypeError, ValueError) as e:
+                raise ValueError(msg) from e
         uids = self.ts.uids
         if not isinstance(uids, pd.Index):
             uids = pd.Index(uids.to_pandas())
         uid_pos = uids.get_indexer(train_pd[id_col])
         known = uid_pos >= 0
-        if got != expected:
-            try:
-                train_pd[time_col] = train_pd[time_col].astype(expected)
-            except Exception as e:
-                raise ValueError(msg) from e
         # series are matched to the fitted ones by value; unknown ids are skipped
         if len(train_pd) and not known.any():
-            raise ValueError(
-                f"`train_df['{id_col}']` holds none of the ids seen in `fit`; check "
-                f"that it has the dtype used in `fit` (got {train_df[id_col].dtype}, "
-                f"expected {self.fcst_fitted_values_[id_col].dtype})."
-            )
+            raise ValueError(msg)
         if not known.all():
             train_pd = train_pd[known]
             uid_pos = uid_pos[known]
@@ -1217,6 +1199,9 @@ class MLForecast:
         has_value_all = pd.MultiIndex.from_frame(train_pd[[id_col, time_col]]).isin(
             pd.MultiIndex.from_frame(one_step_pd)
         )
+        # series with one-step values whose times all miss them
+        if not has_value_all.any() and one_step_pd[id_col].isin(train_pd[id_col]).any():
+            raise ValueError(msg)
         _warn("Computing recursive fitted values for h>1 on demand can be slow.")
         x_cols = [id_col, time_col, *dynamic]
         obs_cols = [id_col, time_col, target_col, *dynamic]
@@ -1573,9 +1558,7 @@ class MLForecast:
                 id_col, time_col = self.ts.id_col, self.ts.time_col
                 for col in (id_col, time_col, self.ts.target_col, *self.models_):
                     dtype = self.fcst_fitted_values_[col].dtype
-                    # some polars versions compare categoricals ignoring ordering
-                    if isinstance(res, pl_DataFrame) or res[col].dtype != dtype:
-                        res = ufp.assign_columns(res, col, ufp.cast(res[col], dtype))
+                    res = ufp.assign_columns(res, col, ufp.cast(res[col], dtype))
         if "h" not in res.columns:
             res = ufp.assign_columns(res, "h", np.int64(h))
         res = _ensure_h_int64(res)

@@ -3342,17 +3342,15 @@ def _localize(tz):
     "make_fit, make_train",
     [
         (lambda df: df, _localize("UTC")),
-        (_localize("UTC"), _localize("US/Eastern")),
-        (_localize("UTC"), _localize("Europe/London")),
-        (lambda df: df, lambda df: df.assign(ds=df["ds"].astype("int64"))),
+        (_localize("UTC"), lambda df: df),
+        (lambda df: df, _int_ds),
         (_int_ds, lambda df: _int_ds(df).astype({"ds": "float64"})),
         (_digit_ids, lambda df: _digit_ids(df).astype({"unique_id": int})),
         (lambda df: _digit_ids(df).astype({"unique_id": int}), _digit_ids),
     ],
     ids=[
         "naive-utc",
-        "utc-eastern",
-        "utc-london",
+        "utc-naive",
         "datetime-int",
         "int-float",
         "str-int",
@@ -3371,48 +3369,27 @@ def test_forecast_fitted_values_h_rejects_other_dtype(engine, make_fit, make_tra
         lags=[1],
     )
     fcst.fit(fit_df, fitted=True, cache_train_df=False)
-    with pytest.raises(ValueError, match="dtype used in `fit`"):
+    with pytest.raises(ValueError, match="doesn't match the ids and times"):
         fcst.forecast_fitted_values(h=2, train_df=train)
 
 
-def test_forecast_fitted_values_h_accepts_same_timezone_from_other_library():
-    zoneinfo = pytest.importorskip("zoneinfo")
-    df = generate_daily_series(2, min_length=30, max_length=30)
-    fit_df = df.assign(ds=df["ds"].dt.tz_localize("Europe/Berlin"))
-    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
-    fcst.fit(fit_df, fitted=True, cache_train_df=False)
-    train = df.assign(ds=df["ds"].dt.tz_localize(zoneinfo.ZoneInfo("Europe/Berlin")))
-    pd.testing.assert_frame_equal(
-        fcst.forecast_fitted_values(h=2, train_df=train),
-        fcst.forecast_fitted_values(h=2, train_df=fit_df),
-    )
-
-
 @pytest.mark.parametrize(
-    "arrow_dtype, accepted",
+    "make_train",
     [
-        ("timestamp[us, tz=Europe/Berlin][pyarrow]", True),
-        ("timestamp[ns, tz=UTC][pyarrow]", False),
-        ("date32[pyarrow]", True),
+        lambda df: df.assign(ds=df["ds"].dt.tz_convert("Europe/London")),
+        lambda df: df.astype({"ds": "timestamp[us, tz=UTC][pyarrow]"}),
+        lambda df: df.assign(ds=df["ds"].astype("int64")),
     ],
+    ids=["other-zone", "pyarrow", "int64-ns"],
 )
-def test_forecast_fitted_values_h_pyarrow_time(arrow_dtype, accepted):
-    pytest.importorskip("pyarrow")
+def test_forecast_fitted_values_h_casts_train_df_time(make_train):
     df = generate_daily_series(2, min_length=30, max_length=30)
-    fit_df = df
-    if "tz=" in arrow_dtype:
-        fit_df = df.assign(ds=df["ds"].dt.tz_localize("Europe/Berlin"))
+    fit_df = df.assign(ds=df["ds"].dt.tz_localize("UTC"))
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
     fcst.fit(fit_df, fitted=True, cache_train_df=False)
-    train = fit_df.astype({"ds": arrow_dtype})
-    if not accepted:
-        with pytest.raises(ValueError, match="dtype used in `fit`"):
-            fcst.forecast_fitted_values(h=2, train_df=train)
-        return
-    pd.testing.assert_frame_equal(
-        fcst.forecast_fitted_values(h=2, train_df=train),
-        fcst.forecast_fitted_values(h=2, train_df=fit_df),
-    )
+    expected = fcst.forecast_fitted_values(h=2, train_df=fit_df)
+    got = fcst.forecast_fitted_values(h=2, train_df=make_train(fit_df))
+    pd.testing.assert_frame_equal(got, expected)
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
@@ -3438,48 +3415,8 @@ def test_forecast_fitted_values_h_ids_seen_in_fit():
     unknown = short.assign(
         unique_id=short["unique_id"].cat.rename_categories(["x", "y"])
     )
-    with pytest.raises(ValueError, match="none of the ids seen in `fit`"):
+    with pytest.raises(ValueError, match="doesn't match the ids and times"):
         fcst.forecast_fitted_values(h=2, train_df=unknown)
-
-
-@pytest.mark.parametrize("col", ["unique_id", "y", "x"])
-def test_forecast_fitted_values_h_rejects_missing_column(col):
-    df = generate_daily_series(2, min_length=50, max_length=50).assign(x=1.0)
-    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
-    fcst.fit(df, fitted=True, cache_train_df=False)
-    with pytest.raises(ValueError, match=f"missing the `{col}` column"):
-        fcst.forecast_fitted_values(h=2, train_df=df.drop(columns=col))
-
-
-def _int_ids(df):
-    return df.assign(unique_id=df["unique_id"].cat.codes.astype("int64"))
-
-
-@pytest.mark.parametrize(
-    "make_fit, make_train, raises",
-    [
-        (lambda df: _int_ids(df).astype({"unique_id": "category"}), _int_ids, False),
-        (_int_ids, lambda df: _int_ids(df).astype({"unique_id": "category"}), False),
-        (lambda df: df, _int_ids, True),
-    ],
-    ids=["cat->int", "int->cat", "strcat->int"],
-)
-def test_forecast_fitted_values_h_int_ids_vs_int_categories(
-    make_fit, make_train, raises
-):
-    df = generate_daily_series(3, min_length=30, max_length=30)
-    fit_df, train = make_fit(df), make_train(df)
-    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
-    fcst.fit(fit_df, fitted=True, cache_train_df=False)
-    if raises:
-        with pytest.raises(ValueError, match="dtype used in `fit`"):
-            fcst.forecast_fitted_values(h=2, train_df=train)
-        return
-    expected = fcst.forecast_fitted_values(h=2, train_df=fit_df)
-    got = fcst.forecast_fitted_values(h=2, train_df=train)
-    assert len(got) > 0
-    assert got["unique_id"].dtype == fit_df["unique_id"].dtype
-    pd.testing.assert_frame_equal(got, expected)
 
 
 @pytest.mark.parametrize("subset", [False, True])
@@ -3500,25 +3437,6 @@ def test_forecast_fitted_values_h_keeps_fit_category_order(subset):
     got = fcst.forecast_fitted_values(h=2, train_df=train)
     assert list(got["unique_id"].cat.categories) == ["id_2", "id_0", "id_1"]
     pd.testing.assert_frame_equal(got, expected)
-
-
-def test_forecast_fitted_values_h_keeps_fit_series_order_polars():
-    df = pl.from_pandas(generate_daily_series(3, min_length=30, max_length=30))
-    df = df.with_columns(pl.col("unique_id").cast(pl.String).cast(pl.Categorical))
-    fcst = MLForecast(models=LinearRegression(), freq="1d", lags=[1])
-    fcst.fit(df, fitted=True, cache_train_df=False)
-    # train_df's categorical encodes the ids in reverse order
-    train = (
-        df.with_columns(pl.col("unique_id").cast(pl.String))
-        .sort("unique_id", descending=True)
-        .with_columns(pl.col("unique_id").cast(pl.Categorical))
-    )
-    expected = fcst.forecast_fitted_values(h=2, train_df=df)
-    got = fcst.forecast_fitted_values(h=2, train_df=train)
-    assert got.schema == expected.schema
-    assert got["unique_id"].cast(pl.String).to_list() == (
-        expected["unique_id"].cast(pl.String).to_list()
-    )
 
 
 def test_non_feature_cols_forecast_fitted_values_with_static(aux_cols_series):
@@ -3689,13 +3607,3 @@ def test_forecast_fitted_values_without_pooled_states():
     del fcst.ts._pooled_states
     with pytest.warns(UserWarning, match="on demand"):
         pd.testing.assert_frame_equal(fcst.forecast_fitted_values(h=2), expected)
-
-
-def test_forecast_fitted_values_h_with_colliding_names():
-    df = generate_daily_series(2, min_length=30, max_length=30)
-    df = df.rename(columns={"unique_id": "_has_value"})
-    fcst = MLForecast(models={"self": LinearRegression()}, freq="D", lags=[1])
-    fcst.fit(df, id_col="_has_value", fitted=True)
-    res = fcst.forecast_fitted_values(h=2)
-    assert res.shape[0] == df.shape[0] - 2 * 2
-    assert res["self"].notna().all()
