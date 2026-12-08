@@ -28,16 +28,16 @@ os.environ.update(
 # polars' jemalloc returns freed memory on a timer, which made its peak RSS vary
 os.environ["_RJEM_MALLOC_CONF"] = "dirty_decay_ms:0,muzzy_decay_ms:0"
 
-N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 6_000))
+N_SERIES = int(os.environ.get("MLF_PERF_SERIES", 5_000))
 REPEATS = int(os.environ.get("MLF_PERF_REPEATS", 3))
 H = 14
 PREDICT_CALLS = 100
 # direct trains a model per horizon, so it needs fewer series to take long enough
 CONFIGS = {
     "recursive": N_SERIES,
-    "direct": N_SERIES // 3,
+    "direct": N_SERIES * 2 // 5,
     "polars": N_SERIES,
-    "polars_direct": N_SERIES // 3,
+    "polars_direct": N_SERIES * 2 // 5,
 }
 _LIBC = ctypes.CDLL("libc.so.6")
 
