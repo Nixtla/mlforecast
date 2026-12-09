@@ -41,6 +41,8 @@ def report(base, pr):
         f"{pr['n_series']:,} series, {pr['repeats']} repeats per run. Fastest time "
         "and median memory of all runs, both sides measured on this runner.",
         "",
+        f"base: `{base['mlforecast']}`, PR: `{pr['mlforecast']}`",
+        "",
         "| config | phase | time (s) | peak RSS growth (MB) |",
         "|---|---|--:|--:|",
         *(row for row, _ in rows),
@@ -60,6 +62,8 @@ def main():
         pr = json.load(f)
     if (base["n_series"], base["repeats"]) != (pr["n_series"], pr["repeats"]):
         sys.exit("the two files are from runs of different sizes")
+    if base["mlforecast"] == pr["mlforecast"]:
+        sys.exit(f"both sides imported mlforecast from {pr['mlforecast']}")
     text, regressed = report(base, pr)
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")

@@ -2,11 +2,12 @@ name: benchmark
 
 # On request: add the `benchmark` label to a PR, or run it by hand with a baseline
 # ref, to compare fit/predict/cross_validation time and peak memory. Fails when a
-# phase regresses by more than 5%.
+# phase regresses by more than 5%. Pushes don't rerun it: remove the label and add
+# it again.
 on:
   pull_request:
     branches: [main]
-    types: [labeled, synchronize, reopened]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       baseline:
@@ -17,10 +18,7 @@ permissions:
 
 jobs:
   benchmark:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'benchmark') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'benchmark'))
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark'
     # at job level, so a run skipped for an unrelated label doesn't cancel this one
     concurrency:
       group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.baseline }}
@@ -70,9 +68,12 @@ jobs:
       - name: Measure
         run: |
           for _ in 1 2; do
-            uv run --no-sync python tests/perf_baseline.py perf_pr.json
-            PYTHONPATH="$RUNNER_TEMP/baseline" uv run --no-sync python tests/perf_baseline.py perf_base.json
+            uv run --no-sync python tests/perf_baseline.py --append perf_pr.json
+            PYTHONPATH="$RUNNER_TEMP/baseline" uv run --no-sync python tests/perf_baseline.py --append perf_base.json
           done
+
+      - name: Check the base side imported the baseline
+        run: jq -e --arg dir "$RUNNER_TEMP/baseline/" '.mlforecast | startswith($dir)' perf_base.json
 
       - name: Compare
         run: uv run --no-sync python tests/perf_compare.py perf_base.json perf_pr.json

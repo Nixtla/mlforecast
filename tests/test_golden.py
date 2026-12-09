@@ -32,19 +32,21 @@ FREQ = {"pandas": "D", "polars": "1d"}
 
 
 def _series(engine="pandas"):
-    # stored, so a change in the generator can't pass for a change in mlforecast
-    path = GOLDEN_DIR / "input.parquet"
-    if not path.exists():
+    # stored, so a change in utilsforecast can't pass for a change in mlforecast
+    paths = [GOLDEN_DIR / "input.parquet", GOLDEN_DIR / "future.parquet"]
+    if not all(path.exists() for path in paths):
         df = generate_series(
             n_series=5, freq="D", min_length=60, max_length=100, n_static_features=2
         )
         df["unique_id"] = "id_" + df["unique_id"].astype(str)
-        df.to_parquet(path, index=False)
-    df = pd.read_parquet(path)
+        # day of month as a future exogenous feature
+        frames = time_features(df, freq="D", features=["day"], h=H)
+        for frame, path in zip(frames, paths):
+            frame.to_parquet(path, index=False)
+    frames = [pd.read_parquet(path) for path in paths]
     if engine == "polars":
-        df = pl.from_pandas(df)
-    # day of month as a future exogenous feature
-    return time_features(df, freq=FREQ[engine], features=["day"], h=H)
+        frames = [pl.from_pandas(frame) for frame in frames]
+    return frames
 
 
 def _make(engine="pandas", **kwargs):
@@ -129,10 +131,16 @@ def _polars():
     )
     out = {
         "predict": fcst.predict(h=H, X_df=future, level=LEVEL),
-        "fitted": fcst.forecast_fitted_values(),
+        "fitted": fcst.forecast_fitted_values(level=LEVEL),
     }
     out["cv"] = fcst.cross_validation(
-        df, n_windows=2, h=H, static_features=STATICS, fitted=True
+        df,
+        n_windows=2,
+        h=H,
+        static_features=STATICS,
+        fitted=True,
+        prediction_intervals=PredictionIntervals(n_windows=2, h=H),
+        level=LEVEL,
     )
     out["cv_fitted"] = fcst.cross_validation_fitted_values()
     return out

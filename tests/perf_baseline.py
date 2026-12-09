@@ -1,11 +1,12 @@
 """Time and per-phase peak memory of fit, predict and cross_validation (Linux only).
 
-    python tests/perf_baseline.py <out.json>
+    python tests/perf_baseline.py [--append] <out.json>
 
 Only uses call forms valid both before and after 2.0, so the same harness can
 measure the baseline and the pilot; hence no static features.
 """
 
+import argparse
 import ctypes
 import gc
 import json
@@ -155,22 +156,33 @@ def _measure(name):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} <out.json>")
-    path = sys.argv[1]
-    out = {"n_series": N_SERIES, "repeats": REPEATS, "configs": {}}
-    if os.path.exists(path):
-        with open(path) as f:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("out")
+    parser.add_argument(
+        "--append", action="store_true", help="add the samples to an existing file"
+    )
+    args = parser.parse_args()
+    import mlforecast
+
+    out = {
+        # the children import the same copy, since they get the same sys.path
+        "mlforecast": os.path.dirname(mlforecast.__file__),
+        "n_series": N_SERIES,
+        "repeats": REPEATS,
+        "configs": {},
+    }
+    if args.append and os.path.exists(args.out):
+        with open(args.out) as f:
             prev = json.load(f)
-        if (prev["n_series"], prev["repeats"]) != (N_SERIES, REPEATS):
-            sys.exit(f"{path} is from a run of a different size")
+        if any(prev[key] != out[key] for key in ("mlforecast", "n_series", "repeats")):
+            sys.exit(f"{args.out} is from a different mlforecast or run size")
         out["configs"] = prev["configs"]
     for name in CONFIGS:
         results = out["configs"].setdefault(name, {})
         for phase, samples in _measure(name).items():
             _add_samples(results, phase, samples)
         print(name, results, file=sys.stderr)
-    with open(path, "w") as f:
+    with open(args.out, "w") as f:
         json.dump(out, f, indent=1)
 
 
