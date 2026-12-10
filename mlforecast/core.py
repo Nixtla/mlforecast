@@ -2196,6 +2196,105 @@ class TimeSeries:
             for tfm in self.target_transforms or ()
         )
 
+    def _validate_pooled_subset(self, idxs: np.ndarray) -> None:
+        """Ensure ``idxs`` forms complete groups for every pooled state."""
+        statics = set(self.static_features_.columns)
+        selected_mask = np.zeros(len(self.uids), dtype=bool)
+        selected_mask[idxs] = True
+        unselected_mask = ~selected_mask
+        for key, state in self._pooled_states.items():
+            if self.id_col in key:
+                continue
+            static_cols = tuple(c for c in key if c in statics)
+            if not static_cols:
+                if not key:
+                    raise ValueError(
+                        "Cannot use `ids` for a partial subset of series with global "
+                        "pooled lag transforms (`global_=True`). These transforms pool "
+                        "across all series and require forecasting all series together."
+                    )
+                raise ValueError(
+                    f"Cannot use `ids` for a partial subset of series with pooled lag "
+                    f"transforms keyed only by dynamic column(s) {list(key)}. Because "
+                    "none of these columns are static features, unselected series may "
+                    "share buckets with the selected series; pass all series or mark "
+                    "the grouping column(s) in `static_features`."
+                )
+            if len(static_cols) == len(key):
+                group_ids = state.series_bucket_id
+            else:
+                group_ids, _ = factorize(self._key_values(static_cols, None))
+            selected_groups = np.unique(group_ids[selected_mask])
+            missing_mask = unselected_mask & np.isin(group_ids, selected_groups)
+            if missing_mask.any():
+                missing_ids = reprlib.repr(
+                    list(self.uids[np.flatnonzero(missing_mask)])
+                )
+                raise ValueError(
+                    f"Cannot use `ids` because pooled lag transforms with "
+                    f"bucket_by={list(key)} require complete groups for static "
+                    f"key column(s) {list(static_cols)}. Missing series from the "
+                    f"selected group(s): {missing_ids}."
+                )
+
+    def _subset_pooled_states(
+        self,
+        idxs: np.ndarray,
+        X_df: Optional[DataFrame],
+        horizon: int,
+    ) -> None:
+        """Subset pooled states to the buckets needed by ``idxs``.
+
+        Also subsets each pooled leaf's inner state to match.
+        """
+        statics = self.static_features_.columns
+        leaves_by_key = self._get_pooled_tfms()
+        new_states: dict[tuple[Any, ...], PooledState] = {}
+        for key, state in self._pooled_states.items():
+            if all(c in statics for c in key):
+                selected_bid = state.series_bucket_id[idxs]
+                kept_buckets, new_series_bid = np.unique(
+                    selected_bid, return_inverse=True
+                )
+                kept_buckets = kept_buckets.astype(np.int64, copy=False)
+                new_series_bid = new_series_bid.astype(np.int64, copy=False)
+            else:
+                assert state.bucket_uniques is not None
+                steps = (
+                    X_df.shape[0] // len(self.uids)
+                    if X_df is not None and len(self.uids)
+                    else horizon
+                )
+                future_keys = self._key_values(
+                    key, X_df, reps=np.full(len(self.uids), steps)
+                )
+                touched = lookup(future_keys, state.bucket_uniques)
+                kept_buckets = np.unique(touched[touched >= 0]).astype(
+                    np.int64, copy=False
+                )
+                if kept_buckets.size == 0:
+                    kept_buckets = np.array([0], dtype=np.int64)
+                    new_series_bid = np.full(len(idxs), -1, dtype=np.int64)
+                else:
+                    selected_bid = state.series_bucket_id[idxs]
+                    pos = np.clip(
+                        np.searchsorted(kept_buckets, np.maximum(selected_bid, 0)),
+                        0,
+                        kept_buckets.size - 1,
+                    )
+                    in_kept = (selected_bid >= 0) & (kept_buckets[pos] == selected_bid)
+                    new_series_bid = np.where(in_kept, pos, -1).astype(
+                        np.int64, copy=False
+                    )
+            new_states[key] = state.take_buckets(
+                bucket_idxs=kept_buckets, series_bucket_id=new_series_bid
+            )
+            for leaf in leaves_by_key.get(key, ()):
+                leaf._pooled_kernel.take_buckets(
+                    inner=leaf._pooled_inner, bucket_idxs=kept_buckets
+                )
+        self._pooled_states = new_states
+
     @contextmanager
     def _maybe_subset(self, idxs: Optional[np.ndarray]) -> Iterator[None]:
         # save original
@@ -2205,23 +2304,24 @@ class TimeSeries:
         last_dates = self.last_dates
         targ_tfms = copy.copy(self.target_transforms)
         lag_tfms = copy.deepcopy(self.transforms)
+        pooled_states = self._pooled_states
 
-        if idxs is not None:
-            # assign subsets
-            self.ga = self.ga.take(idxs)
-            self.uids = uids[idxs]
-            self.static_features_ = ufp.take_rows(statics, idxs)
-            self.static_features_ = ufp.drop_index_if_pandas(self.static_features_)
-            self.last_dates = last_dates[idxs]
-            if self.target_transforms is not None:
-                for i, tfm in enumerate(self.target_transforms):
-                    if isinstance(tfm, _BaseGroupedArrayTargetTransform):
-                        self.target_transforms[i] = tfm.take(idxs)
-            for name, lag_tfm in self.transforms.items():
-                if isinstance(lag_tfm, _BaseLagTransform):
-                    lag_tfm = lag_tfm.take(idxs)
-                self.transforms[name] = lag_tfm
         try:
+            if idxs is not None:
+                # assign subsets
+                self.ga = self.ga.take(idxs)
+                self.uids = uids[idxs]
+                self.static_features_ = ufp.take_rows(statics, idxs)
+                self.static_features_ = ufp.drop_index_if_pandas(self.static_features_)
+                self.last_dates = last_dates[idxs]
+                if self.target_transforms is not None:
+                    for i, tfm in enumerate(self.target_transforms):
+                        if isinstance(tfm, _BaseGroupedArrayTargetTransform):
+                            self.target_transforms[i] = tfm.take(idxs)
+                for name, lag_tfm in self.transforms.items():
+                    if isinstance(lag_tfm, _BaseLagTransform):
+                        lag_tfm = lag_tfm.take(idxs)
+                    self.transforms[name] = lag_tfm
             yield
         finally:
             self.ga = ga
@@ -2230,6 +2330,7 @@ class TimeSeries:
             self.last_dates = last_dates
             self.target_transforms = targ_tfms
             self.transforms = lag_tfms
+            self._pooled_states = pooled_states
 
     def predict(
         self,
@@ -2241,22 +2342,21 @@ class TimeSeries:
         ids: Optional[List[str]] = None,
         model_span: Callable[[str, Any], ContextManager[_SpanResult]] = _no_model_span,
     ) -> DFType:
-        if ids is not None and self._pools_across_series:
-            raise ValueError(
-                "Cannot use `ids` with pooled lag transforms whose bucket_by "
-                f"doesn't include '{self.id_col}'. These transforms require "
-                "forecasting all series together."
-            )
         self._check_aligned_ends()
+        idxs: Optional[np.ndarray] = None
         if ids is not None:
             unseen = set(ids) - set(self.uids)
             if unseen:
                 raise ValueError(
                     f"The following ids weren't seen during training and thus can't be forecasted: {unseen}"
                 )
-            idxs: Optional[np.ndarray] = np.where(ufp.is_in(self.uids, ids))[0]
-        else:
-            idxs = None
+            selected_idxs = np.where(ufp.is_in(self.uids, ids))[0]
+            if len(selected_idxs) == 0:
+                raise ValueError("`ids` cannot be empty.")
+            if len(selected_idxs) < len(self.uids):
+                if self._pooled_states:
+                    self._validate_pooled_subset(idxs=selected_idxs)
+                idxs = selected_idxs
         future_input_cols = self._future_input_cols
         if X_df is None:
             if future_input_cols:
@@ -2331,6 +2431,8 @@ class TimeSeries:
                     )
                 else:
                     X_df = None
+            if idxs is not None and self._pooled_states:
+                self._subset_pooled_states(idxs, X_df, horizon)
             if getattr(self, "max_horizon", None) is None:
                 preds = self._predict_recursive(
                     models=models,

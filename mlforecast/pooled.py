@@ -499,14 +499,16 @@ def _cell_aggregates(
     if "count" in names:
         out["count"] = count
     if "sum" in names or "sumsq" in names:
-        total = np.bincount(idx, weights=y, minlength=n)
+        total = np.bincount(idx, weights=y, minlength=n).astype(np.float64, copy=False)
     if "sum" in names:
         out["sum"] = total
     if "sumsq" in names:
         obs = count > 0
         mean = np.divide(total, count, out=np.zeros(n), where=obs)
         dev = y - centre(mean, obs)
-        out["sumsq"] = np.bincount(idx, weights=dev * dev, minlength=n)
+        out["sumsq"] = np.bincount(idx, weights=dev * dev, minlength=n).astype(
+            np.float64, copy=False
+        )
     if "min" in names:
         buf = np.full(n, np.inf)
         np.minimum.at(buf, idx, y)
@@ -756,6 +758,33 @@ class _RowStore:
         self.indptr = np.concatenate([[0], np.cumsum(counts)])
         self._invalidate()
 
+    def take_buckets(self, bucket_idxs: np.ndarray) -> "_RowStore":
+        """Subset rows to ``bucket_idxs``, compacting bucket ids.
+
+        ``bucket_idxs`` must be sorted and unique.
+        """
+        self.merged()
+        bucket_idxs = np.asarray(bucket_idxs, dtype=np.int64)
+        starts = self.indptr[bucket_idxs]
+        ends = self.indptr[bucket_idxs + 1]
+        sizes = ends - starts
+        new_indptr = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+        total = int(new_indptr[-1])
+        if total == 0:
+            return _RowStore(
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float64),
+                new_indptr,
+            )
+        pos = np.repeat(starts, sizes) + (
+            np.arange(total, dtype=np.int64) - np.repeat(new_indptr[:-1], sizes)
+        )
+        return _RowStore(
+            self.ordinal[pos].copy(),
+            self.y[pos].copy(),
+            new_indptr,
+        )
+
     # the arrays are replaced, never written in place, so references suffice
     def snapshot(self):
         self.merged()
@@ -893,6 +922,14 @@ class _PooledKernel:
             if stats is None:
                 continue
             tfm.stats_ = _grow_rows(stats, remap, n_new, _expanding_fill(tfm, stats))
+
+    def take_buckets(self, inner: dict[str, Any], bucket_idxs: np.ndarray) -> None:
+        """Subset per-bucket inner state to ``bucket_idxs``."""
+        for tfm in inner.values():
+            stats = getattr(tfm, "stats_", None)
+            if stats is None:
+                continue
+            tfm.stats_ = np.ascontiguousarray(stats[bucket_idxs])
 
     @staticmethod
     def _n_obs(res: Dict[str, np.ndarray], k: Union[float, np.ndarray]) -> np.ndarray:
@@ -1231,6 +1268,14 @@ class EwmK(_PooledKernel):
             return
         st["s"] = _grow_rows(st["s"], remap, n_new, 0.0)
         st["started"] = _grow_rows(st["started"], remap, n_new, False)
+
+    def take_buckets(self, inner: dict[str, Any], bucket_idxs: np.ndarray) -> None:
+        """Subset per-bucket EWM state to ``bucket_idxs``."""
+        st = inner["_state"]
+        if st["s"] is None:
+            return
+        st["s"] = np.ascontiguousarray(st["s"][bucket_idxs])
+        st["started"] = np.ascontiguousarray(st["started"][bucket_idxs])
 
     def _fold(self, s, started, vals, obs):
         a = self.tfm.alpha
@@ -1834,6 +1879,37 @@ class PooledState:
 
     def set_series_bucket_id(self, bucket_id: np.ndarray) -> None:
         self.series_bucket_id = bucket_id
+
+    def take_buckets(
+        self, bucket_idxs: np.ndarray, series_bucket_id: np.ndarray
+    ) -> "PooledState":
+        """Subset this state to ``bucket_idxs`` with remapped series ids.
+
+        ``bucket_idxs`` must be sorted and unique.
+        """
+        bucket_idxs = np.asarray(bucket_idxs, dtype=np.int64)
+        sub_base = {
+            name: np.ascontiguousarray(arr[bucket_idxs])
+            for name, arr in self.base.items()
+        }
+        sub = PooledState(
+            key_cols=list(self.key_cols),
+            n_buckets=int(bucket_idxs.size),
+            n_ordinals=self.n_ordinals,
+            base=sub_base,
+            series_bucket_id=np.asarray(series_bucket_id, dtype=np.int64),
+            bucket_uniques=(
+                None
+                if self.bucket_uniques is None
+                else self.bucket_uniques[bucket_idxs]
+            ),
+        )
+        # Preserve _width explicitly; row-only states have an empty base dict.
+        sub._width = self._width
+        sub.shift = {view: arr[bucket_idxs].copy() for view, arr in self.shift.items()}
+        if self._rows is not None:
+            sub._rows = self._rows.take_buckets(bucket_idxs)
+        return sub
 
     # -- cheap rollback for TimeSeries._backup and update -------------
     def snapshot(self):
