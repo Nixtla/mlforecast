@@ -70,7 +70,7 @@ from .conformal_prediction import (
     _rescale_interval_columns,
     get_conformal_method,
     compute_conformity_scores,
-    validate_observed_calibration_targets,
+    _check_calibration_targets,
 )
 
 _get_conformal_method = get_conformal_method  # backward compat
@@ -583,15 +583,7 @@ class MLForecast:
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
             validate_data (bool): Run data quality validations before preprocessing. Warns about missing dates and raises on duplicate rows. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
-            allow_null_target (bool): Allow nulls in the target column instead of raising.
-                The rows are kept on the time grid while the features are computed -- so
-                lags stay positional and the series has no gaps -- and are then dropped
-                from the returned features and target, since the target isn't known for
-                them. Use it when a null means "not observed" rather than zero, e.g. a
-                product that didn't exist yet, and pass `skipna=True` to the lag
-                transforms so the nulls don't count toward their sample counts either.
-                Rows dropped this way don't appear in `forecast_fitted_values()`.
-                Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column, e.g. for periods in which a product didn't exist. These rows are used to compute the features and then dropped. Lag transforms and local scalers with the default `skipna=None` ignore the nulls when computing their statistics. Defaults to False.
 
         Returns:
             DataFrame or tuple of pandas Dataframe and a numpy array: `df` plus added features and target(s).
@@ -681,7 +673,7 @@ class MLForecast:
             as_numpy (bool, optional): Whether prediction passes a numpy array to the model instead of a dataframe. When None, any value from a previous fit is preserved (False for a fresh instance). Defaults to None.
             validate_data (bool): Run data quality validations before warming up. Warns about missing dates and raises on duplicate rows. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. When None, keeps the ones from the last fit that are in `df`; pass `[]` to make every column a feature. Defaults to None.
-            allow_null_target (bool): Allow nulls in the target column instead of raising. See `preprocess` for the semantics. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `preprocess` for details. Defaults to False.
 
         Returns:
             MLForecast: Forecast object with the internal state built from `df`.
@@ -891,6 +883,10 @@ class MLForecast:
                 f"settings are: {min_samples}, shortest serie has: {min_size}. "
                 "Please reduce the number of windows, horizon or remove those series."
             )
+        if allow_null_target:
+            _check_calibration_targets(
+                df, id_col, time_col, target_col, n_windows, h, step_size=h
+            )
         # cross-validation fits the TimeSeries it runs on and leaves CV state
         # behind; run it on a copy so `self` only carries what `fit` sets afterwards
         scratch = self._with_ts(self.ts._clone_cold())
@@ -914,8 +910,6 @@ class MLForecast:
             as_numpy=as_numpy,
             allow_null_target=allow_null_target,
         )
-        if allow_null_target:
-            validate_observed_calibration_targets(cv_results, target_col, n_windows, h)
         return compute_conformity_scores(
             cv_results, list(self.models.keys()), target_col
         )
@@ -1344,10 +1338,7 @@ class MLForecast:
                 passing `train_df`. Disable this to avoid the memory overhead and pass
                 `train_df` directly to `forecast_fitted_values` when needed. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
-            allow_null_target (bool): Allow nulls in the target column instead of raising.
-                The rows stay on the time grid while the features are computed and are then
-                excluded from model fitting. See `preprocess` for the full semantics.
-                They also won't appear in `forecast_fitted_values()`. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `preprocess` for details. Defaults to False.
 
         Returns:
             MLForecast: Forecast object with series values and trained models.
@@ -1721,15 +1712,18 @@ class MLForecast:
                     "`Recalibration(h=...)`."
                 )
             n_windows = method.n_windows or (pi.n_windows if pi is not None else 2)
-            backtest_results = _frozen_backtest(
-                self, df, n_windows, h, method.step_size, train_ends
-            )
-            validate_observed_calibration_targets(
-                backtest_results,
+            _check_calibration_targets(
+                df,
+                self.ts.id_col,
+                self.ts.time_col,
                 self.ts.target_col,
                 n_windows,
                 h,
-                source="transfer `Recalibration`",
+                method.step_size,
+                source="`Recalibration`",
+            )
+            backtest_results = _frozen_backtest(
+                self, df, n_windows, h, method.step_size, train_ends
             )
             return TransferResult(
                 cs_df=compute_conformity_scores(
@@ -1746,17 +1740,18 @@ class MLForecast:
             )
         if isinstance(method, ErrorScaling):
             n_windows = method.n_windows or pi.n_windows
-            backtest_results = _frozen_backtest(
-                self, df, n_windows, pi.h, method.step_size, train_ends
-            )
-            # a single null residual makes the pooled IQR ratio NaN, which
-            # scales *every* source score to NaN and yields null intervals
-            validate_observed_calibration_targets(
-                backtest_results,
+            _check_calibration_targets(
+                df,
+                self.ts.id_col,
+                self.ts.time_col,
                 self.ts.target_col,
                 n_windows,
                 pi.h,
-                source="transfer `ErrorScaling`",
+                method.step_size,
+                source="`ErrorScaling`",
+            )
+            backtest_results = _frozen_backtest(
+                self, df, n_windows, pi.h, method.step_size, train_ends
             )
             target_cs_df = compute_conformity_scores(
                 backtest_results, model_names, self.ts.target_col
@@ -2022,7 +2017,7 @@ class MLForecast:
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
             validate_data (bool): Run data quality validations on the full dataset before cross-validation. Warns about missing dates and raises on duplicate rows. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
-            allow_null_target (bool): Allow nulls in the target column instead of raising. See `preprocess` for the semantics. Null rows are still used to build each window's features and are excluded from fitting, but a null that falls inside a *validation* window is returned as a null actual rather than dropped, so the row count stays aligned with `h * n_windows` per serie. Filter them out before scoring. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `preprocess` for details. Nulls in the validation windows are returned as null targets. Defaults to False.
 
         Returns:
             pandas or polars DataFrame: Predictions for each window with the series id, timestamp, last train date, target value and predictions from each model.
