@@ -1889,15 +1889,21 @@ class MLForecast:
             )
             n_series = len(ids)
         _check_scores_horizon(pi.h, h, _REFIT_FIX_H)
+        cs_h, horizon = pi.h, h
+        if self.ts._horizons is not None:
+            # with sparse horizons the scores and the forecasts only have
+            # one row per trained horizon up to `pi.h` and `h` respectively
+            cs_h = sum(th < pi.h for th in self.ts._horizons)
+            horizon = sum(th < h for th in self.ts._horizons)
         return _get_conformal_method(pi.method)(
             forecasts,
             scores,
             model_names=list(self.models.keys()),
             level=level,
-            cs_h=pi.h,
+            cs_h=cs_h,
             cs_n_windows=pi.n_windows,
             n_series=n_series,
-            horizon=h,
+            horizon=horizon,
         )
 
     def _add_intervals_to_calibrated(
