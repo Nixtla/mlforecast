@@ -419,6 +419,7 @@ class TimeSeries:
             namer=lag_transforms_namer,
         )
         self.horizon_features_ = {}
+        self.allow_null_target = False
         self.ga: GroupedArray
 
     def _get_core_lag_tfms(self) -> Dict[str, _BaseLagTransform]:
@@ -697,6 +698,28 @@ class TimeSeries:
         if core_tfms:
             self._compute_transforms(core_tfms, updates_only=False)
 
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        """Set the transforms' `skipna=None` to `allow_null_target`."""
+        for tfm in self.transforms.values():
+            if isinstance(tfm, _BaseLagTransform):
+                tfm._resolve_skipna(allow_null_target)
+        for target_tfm in self.target_transforms or []:
+            if hasattr(target_tfm, "_resolve_skipna"):
+                target_tfm._resolve_skipna(allow_null_target)
+
+    def _check_null_target_support(self) -> None:
+        unsafe_target_tfms = [
+            type(tfm).__name__
+            for tfm in (self.target_transforms or [])
+            if not getattr(tfm, "_nan_safe", False)
+        ]
+        if unsafe_target_tfms:
+            raise ValueError(
+                "allow_null_target=True is not supported with these target "
+                f"transforms: {unsafe_target_tfms}. They would propagate the nulls "
+                "to the fitted values and predictions of the affected series."
+            )
+
     def _advance_lag_transform_states(
         self,
         prev_ga: GroupedArray,
@@ -932,13 +955,22 @@ class TimeSeries:
         weight_col: Optional[str] = None,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> "TimeSeries":
         """Save the series values, ids and last dates."""
         validate_format(df, id_col, time_col, target_col)
         _validate_no_null_times(df, time_col)
         validate_freq(df[time_col], self.freq)
+        self.allow_null_target = allow_null_target
+        self._resolve_skipna(allow_null_target)
         if ufp.is_nan_or_none(df[target_col]).any():
-            raise ValueError(f"{target_col} column contains null values.")
+            if not allow_null_target:
+                raise ValueError(
+                    f"{target_col} column contains null values. Pass "
+                    "`allow_null_target=True` to `fit` or `preprocess` to use these "
+                    "rows only to compute the features."
+                )
+            self._check_null_target_support()
         if non_feature_cols is not None and not isinstance(non_feature_cols, list):
             raise TypeError(
                 "non_feature_cols takes a list of column names, "
@@ -1342,12 +1374,13 @@ class TimeSeries:
             else:
                 df = ufp.filter_with_mask(df, keep_rows)
             df = ufp.copy_if_pandas(df, deep=False)
-            last_idxs = self.ga.indptr[1:] - 1
-            if self._sort_idxs is not None:
-                last_idxs = self._sort_idxs[last_idxs]
-            last_vals_nan = ~keep_rows[last_idxs]
-            if last_vals_nan.any():
-                self._dropped_series = np.where(last_vals_nan)[0]
+            # a series that ends on a null target still has training rows
+            keep_sorted = (
+                keep_rows if self._sort_idxs is None else keep_rows[self._sort_idxs]
+            )
+            fully_dropped = ~np.logical_or.reduceat(keep_sorted, self.ga.indptr[:-1])
+            if fully_dropped.any():
+                self._dropped_series = np.where(fully_dropped)[0]
                 dropped_ids = reprlib.repr(list(self.uids[self._dropped_series]))
                 _warn(
                     "The following series were dropped completely "
@@ -1568,6 +1601,7 @@ class TimeSeries:
         horizon_features: Optional[Dict[int, List[str]]] = None,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> Union[DFType, Tuple[DFType, np.ndarray]]:
         """Add the features to `data` and save the required information for the predictions step.
 
@@ -1582,6 +1616,7 @@ class TimeSeries:
             horizon_features: Mapping of 1-indexed horizons to the dynamic
                 exogenous columns each horizon's model uses.
             non_feature_cols: Columns of `data` that aren't passed to the models.
+            allow_null_target: Allow nulls in the target column.
         """
         self.dropna = dropna
         self.as_numpy = as_numpy
@@ -1595,6 +1630,7 @@ class TimeSeries:
             keep_last_n=keep_last_n,
             weight_col=weight_col,
             non_feature_cols=non_feature_cols,
+            allow_null_target=allow_null_target,
         )
         return self._transform(
             df=data,
@@ -1621,6 +1657,7 @@ class TimeSeries:
         trim: bool = True,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> "TimeSeries":
         """Build all internal state from `df` without materializing features.
 
@@ -1655,6 +1692,7 @@ class TimeSeries:
                 state. `MLForecast.transfer` disables this to keep the full
                 provided history.
             non_feature_cols: Columns of `df` that aren't passed to the models.
+            allow_null_target: Allow nulls in the target column.
         """
         self._fit(
             df=df,
@@ -1665,6 +1703,7 @@ class TimeSeries:
             keep_last_n=keep_last_n,
             weight_col=weight_col,
             non_feature_cols=non_feature_cols,
+            allow_null_target=allow_null_target,
         )
         # must run before trimming: local stateful transforms (Expanding*/EWM)
         # warm their buffers from the full history
@@ -1693,6 +1732,7 @@ class TimeSeries:
             static_features=self.static_features,
             keep_last_n=self.keep_last_n,
             weight_col=self.weight_col,
+            allow_null_target=getattr(self, "allow_null_target", False),
         )
 
     def _fit_settings(self) -> Dict[str, Any]:

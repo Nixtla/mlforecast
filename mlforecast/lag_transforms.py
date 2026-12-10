@@ -153,6 +153,9 @@ class _BaseLagTransform(BaseEstimator):
         init_args.pop("global_", None)
         init_args.pop("bucket_by", None)
         init_args.pop("time_agg", None)
+        if "skipna" in init_args:
+            # None is resolved at fit by `_resolve_skipna`
+            init_args["skipna"] = init_args["skipna"] is True
         # resolved along the class hierarchy, so a subclass keeps its parent's
         # coreforecast counterpart
         for cls in type(self).__mro__:
@@ -165,6 +168,10 @@ class _BaseLagTransform(BaseEstimator):
             )
         self._core_tfm = core_cls(lag=lag, **init_args)
         return self
+
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        if getattr(self, "skipna", False) is None and not self._is_pooled:
+            self._core_tfm.skipna = allow_null_target
 
     def _get_name(self, lag: int) -> str:
         init_params = self._get_init_signature()
@@ -374,6 +381,7 @@ class _RollingBase(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         """
         Args:
@@ -401,9 +409,13 @@ class _RollingBase(_BaseLagTransform):
                 ``"mean"``, ``"min"``, ``"max"``. Requires ``global_`` or a ``bucket_by``
                 without the id column. Defaults to None, which treats each row as an
                 individual pooled sample.
+            skipna (bool, optional): Skip null values when computing the statistic.
+                Pooled transforms always skip them. Defaults to None, which follows
+                ``allow_null_target``.
         """
         self.window_size = window_size
         self.min_samples = min_samples
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
 
     @property
@@ -448,6 +460,7 @@ class RollingQuantile(_RollingBase):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         super().__init__(
             window_size=window_size,
@@ -455,6 +468,7 @@ class RollingQuantile(_RollingBase):
             global_=global_,
             bucket_by=bucket_by,
             time_agg=time_agg,
+            skipna=skipna,
         )
         self.p = p
 
@@ -464,6 +478,7 @@ class RollingQuantile(_RollingBase):
             p=self.p,
             window_size=self.window_size,
             min_samples=self.min_samples,
+            skipna=self.skipna is True,
         )
         return self
 
@@ -479,6 +494,7 @@ class _Seasonal_RollingBase(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         """
         Args:
@@ -507,10 +523,14 @@ class _Seasonal_RollingBase(_BaseLagTransform):
                 ``"mean"``, ``"min"``, ``"max"``. Requires ``global_`` or a ``bucket_by``
                 without the id column. Defaults to None, which treats each row as an
                 individual pooled sample.
+            skipna (bool, optional): Skip null values when computing the statistic.
+                Pooled transforms always skip them. Defaults to None, which follows
+                ``allow_null_target``.
         """
         self.season_length = season_length
         self.window_size = window_size
         self.min_samples = min_samples
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
 
     @property
@@ -556,6 +576,7 @@ class SeasonalRollingQuantile(_Seasonal_RollingBase):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         super().__init__(
             season_length=season_length,
@@ -564,6 +585,7 @@ class SeasonalRollingQuantile(_Seasonal_RollingBase):
             global_=global_,
             bucket_by=bucket_by,
             time_agg=time_agg,
+            skipna=skipna,
         )
         self.p = p
 
@@ -588,6 +610,9 @@ class _ExpandingBase(_BaseLagTransform):
             ``"mean"``, ``"min"``, ``"max"``. Requires ``global_`` or a ``bucket_by``
             without the id column. Defaults to None, which treats each row as an
             individual pooled sample.
+        skipna (bool, optional): Skip null values when computing the statistic.
+            Pooled transforms always skip them. Defaults to None, which follows
+            ``allow_null_target``.
     """
 
     def __init__(
@@ -595,7 +620,9 @@ class _ExpandingBase(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg)
 
     @property
@@ -642,11 +669,13 @@ class ExpandingQuantile(_ExpandingBase):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         super().__init__(
             global_=global_,
             bucket_by=bucket_by,
             time_agg=time_agg,
+            skipna=skipna,
         )
         self.p = p
 
@@ -682,6 +711,9 @@ class ExponentiallyWeightedMean(_BaseLagTransform):
             Defaults to ``"mean"``, which matches EWM's bucket-mean update rule: each
             timestamp contributes its bucket aggregate mean exactly once, regardless
             of how many rows aggregated there. ``None`` is not accepted.
+        skipna (bool, optional): Skip null values when computing the statistic.
+            Pooled transforms always skip them. Defaults to None, which follows
+            ``allow_null_target``.
     """
 
     _per_series_time_aggs = ("mean",)
@@ -698,8 +730,10 @@ class ExponentiallyWeightedMean(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: str = "mean",
+        skipna: Optional[bool] = None,
     ):
         self.alpha = alpha
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg, allow_none=False)
 
     @property
@@ -748,6 +782,9 @@ class Offset(_BaseLagTransform):
 
     def _get_configured_lag(self) -> int:
         return self.tfm._get_configured_lag() - self.n
+
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        self.tfm._resolve_skipna(allow_null_target)
 
     def _pooled_leaves(self):
         return self.tfm._pooled_leaves()
@@ -813,6 +850,10 @@ class Combine(_BaseLagTransform):
 
     def update(self, ga: CoreGroupedArray) -> np.ndarray:
         return self.operator(self.tfm1.update(ga), self.tfm2.update(ga))
+
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        self.tfm1._resolve_skipna(allow_null_target)
+        self.tfm2._resolve_skipna(allow_null_target)
 
     @property
     def update_samples(self):

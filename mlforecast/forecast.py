@@ -70,6 +70,7 @@ from .conformal_prediction import (
     _rescale_interval_columns,
     get_conformal_method,
     compute_conformity_scores,
+    _check_calibration_targets,
 )
 
 _get_conformal_method = get_conformal_method  # backward compat
@@ -558,6 +559,7 @@ class MLForecast:
         validate_data: bool = True,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> Union[DFType, Tuple[DFType, np.ndarray]]:
         """Add the features to `data`.
 
@@ -581,6 +583,7 @@ class MLForecast:
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
             validate_data (bool): Run data quality validations before preprocessing. Warns about missing dates and raises on duplicate rows. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
+            allow_null_target (bool): Allow nulls in the target column, e.g. for periods in which a product didn't exist. These rows are used to compute the features and then dropped. Lag transforms and local scalers with the default `skipna=None` ignore the nulls when computing their statistics. Defaults to False.
 
         Returns:
             DataFrame or tuple of pandas Dataframe and a numpy array: `df` plus added features and target(s).
@@ -616,6 +619,7 @@ class MLForecast:
             as_numpy=as_numpy,
             weight_col=weight_col,
             horizon_features=resolved_horizon_features,
+            allow_null_target=allow_null_target,
         )
         self._drop_transfer_intervals()
         return prep
@@ -637,6 +641,7 @@ class MLForecast:
         validate_data: bool = True,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> "MLForecast":
         """Build the internal state from `df` without computing the features.
 
@@ -668,6 +673,7 @@ class MLForecast:
             as_numpy (bool, optional): Whether prediction passes a numpy array to the model instead of a dataframe. When None, any value from a previous fit is preserved (False for a fresh instance). Defaults to None.
             validate_data (bool): Run data quality validations before warming up. Warns about missing dates and raises on duplicate rows. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. When None, keeps the ones from the last fit that are in `df`; pass `[]` to make every column a feature. Defaults to None.
+            allow_null_target (bool): Allow nulls in the target column. See `preprocess` for details. Defaults to False.
 
         Returns:
             MLForecast: Forecast object with the internal state built from `df`.
@@ -735,6 +741,7 @@ class MLForecast:
             horizons=horizons,
             as_numpy=as_numpy,
             horizon_features=resolved_horizon_features,
+            allow_null_target=allow_null_target,
         )
         self._drop_transfer_intervals()
         return self
@@ -856,6 +863,7 @@ class MLForecast:
         as_numpy: bool = False,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> DFType:
         """Compute conformity scores.
 
@@ -874,6 +882,10 @@ class MLForecast:
                 "Minimum required samples in each serie for the prediction intervals "
                 f"settings are: {min_samples}, shortest serie has: {min_size}. "
                 "Please reduce the number of windows, horizon or remove those series."
+            )
+        if allow_null_target:
+            _check_calibration_targets(
+                df, id_col, time_col, target_col, n_windows, h, step_size=h
             )
         # cross-validation fits the TimeSeries it runs on and leaves CV state
         # behind; run it on a copy so `self` only carries what `fit` sets afterwards
@@ -896,6 +908,7 @@ class MLForecast:
             horizon_feature_templates=horizon_feature_templates,
             prediction_intervals=None,
             as_numpy=as_numpy,
+            allow_null_target=allow_null_target,
         )
         return compute_conformity_scores(
             cv_results, list(self.models.keys()), target_col
@@ -1295,6 +1308,7 @@ class MLForecast:
         cache_train_df: bool = True,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> "MLForecast":
         """Apply the feature engineering and train the models.
 
@@ -1324,6 +1338,7 @@ class MLForecast:
                 passing `train_df`. Disable this to avoid the memory overhead and pass
                 `train_df` directly to `forecast_fitted_values` when needed. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
+            allow_null_target (bool): Allow nulls in the target column. See `preprocess` for details. Defaults to False.
 
         Returns:
             MLForecast: Forecast object with series values and trained models.
@@ -1351,6 +1366,7 @@ class MLForecast:
                 n_windows=prediction_intervals.n_windows,
                 h=prediction_intervals.h,
                 as_numpy=as_numpy,
+                allow_null_target=allow_null_target,
             )
             source_scales = _raw_series_scales(
                 df=df,
@@ -1380,6 +1396,7 @@ class MLForecast:
                 as_numpy=as_numpy,
                 weight_col=weight_col,
                 validate_data=validate_data,
+                allow_null_target=allow_null_target,
             )
 
             # Get the effective max horizon and internal horizons from preprocessing
@@ -1442,6 +1459,7 @@ class MLForecast:
                 as_numpy=as_numpy,
                 weight_col=weight_col,
                 validate_data=validate_data,
+                allow_null_target=allow_null_target,
             )
             if isinstance(prep, tuple):
                 X, y = prep
@@ -1694,6 +1712,16 @@ class MLForecast:
                     "`Recalibration(h=...)`."
                 )
             n_windows = method.n_windows or (pi.n_windows if pi is not None else 2)
+            _check_calibration_targets(
+                df,
+                self.ts.id_col,
+                self.ts.time_col,
+                self.ts.target_col,
+                n_windows,
+                h,
+                method.step_size,
+                source="`Recalibration`",
+            )
             backtest_results = _frozen_backtest(
                 self, df, n_windows, h, method.step_size, train_ends
             )
@@ -1711,13 +1739,19 @@ class MLForecast:
                 "`prediction_intervals=PredictionIntervals(...)`."
             )
         if isinstance(method, ErrorScaling):
-            backtest_results = _frozen_backtest(
-                self,
+            n_windows = method.n_windows or pi.n_windows
+            _check_calibration_targets(
                 df,
-                method.n_windows or pi.n_windows,
+                self.ts.id_col,
+                self.ts.time_col,
+                self.ts.target_col,
+                n_windows,
                 pi.h,
                 method.step_size,
-                train_ends,
+                source="`ErrorScaling`",
+            )
+            backtest_results = _frozen_backtest(
+                self, df, n_windows, pi.h, method.step_size, train_ends
             )
             target_cs_df = compute_conformity_scores(
                 backtest_results, model_names, self.ts.target_col
@@ -1948,6 +1982,7 @@ class MLForecast:
         validate_data: bool = True,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> DFType:
         """Perform time series cross validation.
         Creates `n_windows` splits where each window has `h` test periods,
@@ -1982,6 +2017,7 @@ class MLForecast:
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
             validate_data (bool): Run data quality validations on the full dataset before cross-validation. Warns about missing dates and raises on duplicate rows. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
+            allow_null_target (bool): Allow nulls in the target column. See `preprocess` for details. Nulls in the validation windows are returned as null targets. Defaults to False.
 
         Returns:
             pandas or polars DataFrame: Predictions for each window with the series id, timestamp, last train date, target value and predictions from each model.
@@ -2033,6 +2069,7 @@ class MLForecast:
                             as_numpy=as_numpy,
                             weight_col=weight_col,
                             validate_data=False,
+                            allow_null_target=allow_null_target,
                         )
                     cv_models.append(self.models_)
                     if fitted:
@@ -2068,6 +2105,7 @@ class MLForecast:
                             return_X_y=False,
                             weight_col=weight_col,
                             validate_data=False,
+                            allow_null_target=allow_null_target,
                         )
                     assert not isinstance(prep, tuple)
                     effective_max_horizon = self.ts.max_horizon
