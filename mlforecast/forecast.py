@@ -204,7 +204,7 @@ def _frozen_backtest(
             preds,
             on=[id_col, time_col],
         )
-        expected_rows = h * len(nw.from_native(cutoffs))
+        expected_rows = fcst._n_steps(h) * len(nw.from_native(cutoffs))
         if len(nw.from_native(joined)) != expected_rows:
             raise ValueError(
                 "Frozen-model backtest predictions did not align with the "
@@ -1611,6 +1611,12 @@ class MLForecast:
         ids = [self.ts.id_col, self.ts.time_col]
         return ufp.anti_join(expected, X_df[ids], on=ids)
 
+    def _n_steps(self, h: int) -> int:
+        """Forecast steps per series up to `h`, only the trained ones with sparse horizons."""
+        if self.ts.max_horizon is None or self.ts._horizons is None:
+            return h
+        return sum(step < h for step in self.ts._horizons)
+
     def _check_fitted(self) -> None:
         if not hasattr(self, "models_"):
             raise ValueError(
@@ -1833,8 +1839,8 @@ class MLForecast:
             result.cs_df,
             model_names=model_names,
             level=level,
-            horizon=h,
-            cs_h=result.h,
+            horizon=self._n_steps(h),
+            cs_h=self._n_steps(result.h),
             method=method,
         )
         if result.target_scales is None:
@@ -1894,10 +1900,10 @@ class MLForecast:
             scores,
             model_names=list(self.models.keys()),
             level=level,
-            cs_h=pi.h,
+            cs_h=self._n_steps(pi.h),
             cs_n_windows=pi.n_windows,
             n_series=n_series,
-            horizon=h,
+            horizon=self._n_steps(h),
         )
 
     def _add_intervals_to_calibrated(
