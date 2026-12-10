@@ -3301,11 +3301,13 @@ def test_null_times_raise(engine):
             series_with_nulls, n_windows=2, h=2, num_iterations=1
         ),
     ]
+    # utilsforecast main words this as "The time column ('ds') contains null values."
+    null_ds_msg = r"(ds column|time column \('ds'\)) contains null values"
     for call in calls:
-        with pytest.raises(ValueError, match="ds column contains null values"):
+        with pytest.raises(ValueError, match=null_ds_msg):
             call()
     fcst.fit(series)
-    with pytest.raises(ValueError, match="ds column contains null values"):
+    with pytest.raises(ValueError, match=null_ds_msg):
         fcst.update(series_with_nulls)
 
 
