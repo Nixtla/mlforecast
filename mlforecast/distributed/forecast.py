@@ -322,9 +322,6 @@ class DistributedMLForecast:
         self._base_ts.dropna = dropna
         self._base_ts.keep_last_n = keep_last_n
         self._base_ts.weight_col = weight_col
-        # `_fit` runs on per-partition deepcopies, so the base never records this
-        # itself; stash it here like the other settings `predict(new_df=...)`
-        # reads back when it rebuilds the partition states.
         self._base_ts.allow_null_target = allow_null_target
         self._partition_results = self._preprocess_partitions(
             data=data,
@@ -375,7 +372,7 @@ class DistributedMLForecast:
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
                 Defaults to None.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
-            allow_null_target (bool): Allow nulls in the target column instead of raising. The rows are kept on the time grid while each partition's features are computed and dropped afterwards. See `MLForecast.preprocess` for the full semantics. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `MLForecast.preprocess` for details. Defaults to False.
 
         Returns:
             (same type as df): `df` with added features.
@@ -511,7 +508,7 @@ class DistributedMLForecast:
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
                 Defaults to None.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
-            allow_null_target (bool): Allow nulls in the target column instead of raising. The rows stay on the time grid while the features are computed and are excluded from model fitting. See `MLForecast.preprocess` for the full semantics. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `MLForecast.preprocess` for details. Defaults to False.
 
         Returns:
             (DistributedMLForecast): Forecast object with series values and trained models.
@@ -818,7 +815,7 @@ class DistributedMLForecast:
             input_size (int, optional): Maximum training samples per serie in each window. If None, will use an expanding window.
                 Defaults to None.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
-            allow_null_target (bool): Allow nulls in the target column instead of raising. See `MLForecast.preprocess` for the semantics. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `MLForecast.preprocess` for details. Defaults to False.
 
         Returns:
             (dask, spark or ray DataFrame): Predictions for each window with the series id, timestamp, target value and predictions from each model.

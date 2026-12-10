@@ -231,7 +231,7 @@ class LightGBMCV:
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
-            allow_null_target (bool): Allow nulls in the target column instead of raising. The rows are kept while each window's features are computed and dropped before training. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `MLForecast.preprocess` for details. Defaults to False.
 
         Returns:
             (LightGBMCV): CV object with internal data structures for partial_fit.
@@ -321,11 +321,6 @@ class LightGBMCV:
         return self
 
     def _eval_metric(self, preds: pd.DataFrame, weight_col: Optional[str]) -> float:
-        """Score one window's predictions, ignoring unobserved actuals.
-
-        With `allow_null_target` a validation timestamp can have no actual, which
-        would make every metric (and therefore early stopping) NaN.
-        """
         valid_target = preds[self.target_col].notna()
         if not valid_target.all():
             preds = preds[valid_target]
@@ -513,7 +508,7 @@ class LightGBMCV:
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
-            allow_null_target (bool): Allow nulls in the target column instead of raising. See `MLForecast.preprocess` for the semantics. Defaults to False.
+            allow_null_target (bool): Allow nulls in the target column. See `MLForecast.preprocess` for details. Defaults to False.
 
         Returns:
             (list of tuple): List of (boosting rounds, metric value) tuples.
