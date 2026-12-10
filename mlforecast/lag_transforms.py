@@ -153,6 +153,10 @@ class _BaseLagTransform(BaseEstimator):
         init_args.pop("global_", None)
         init_args.pop("bucket_by", None)
         init_args.pop("time_agg", None)
+        if "skipna" in init_args:
+            # ``None`` means "decide at fit time"; start from the conservative
+            # default and let ``_resolve_skipna`` flip it.
+            init_args["skipna"] = init_args["skipna"] is True
         # resolved along the class hierarchy, so a subclass keeps its parent's
         # coreforecast counterpart
         for cls in type(self).__mro__:
@@ -165,6 +169,36 @@ class _BaseLagTransform(BaseEstimator):
             )
         self._core_tfm = core_cls(lag=lag, **init_args)
         return self
+
+    @property
+    def _accepts_skipna(self) -> bool:
+        """Whether this transform takes ``skipna`` at all.
+
+        Derived from the signature so it can't drift from the constructors.
+        ``Lag``/``LookupLag`` don't take it (the lag of an unobserved value is
+        genuinely unobserved), and the wrappers delegate to inner transforms.
+        """
+        return "skipna" in self._get_init_signature()
+
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        """Apply a deferred ``skipna=None`` now that the fit-time flag is known.
+
+        ``skipna=None`` (the default) means "skip nulls if the caller said the
+        target may contain them", so `allow_null_target=True` is enough on its
+        own. An explicit True/False always wins and was already validated at
+        construction.
+
+        Mutates only ``_core_tfm.skipna``, never the declared ``skipna``, so a
+        later fit with a different `allow_null_target` re-resolves from scratch.
+        Feature names are fixed before this runs (they're built during
+        `_parse_transforms`), so they don't move either way.
+        """
+        if not self._accepts_skipna or getattr(self, "skipna", None) is not None:
+            return
+        # pooled scopes always skip nulls via their own aggregates
+        if self._is_pooled:
+            return
+        self._core_tfm.skipna = allow_null_target
 
     def _get_name(self, lag: int) -> str:
         init_params = self._get_init_signature()
@@ -374,6 +408,7 @@ class _RollingBase(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         """
         Args:
@@ -401,9 +436,19 @@ class _RollingBase(_BaseLagTransform):
                 ``"mean"``, ``"min"``, ``"max"``. Requires ``global_`` or a ``bucket_by``
                 without the id column. Defaults to None, which treats each row as an
                 individual pooled sample.
+            skipna (bool, optional): Exclude NaN target values from the statistic
+                instead of propagating them, so they don't count toward the
+                window's sample count either. Defaults to None, which follows
+                ``allow_null_target`` on ``MLForecast.preprocess``/``fit``: if you
+                said the target may contain nulls, they're skipped. Pass False to
+                propagate them anyway (a null window then yields a null feature),
+                or True to skip them regardless. Only affects local (per-series)
+                mode: pooled scopes (``global_``, ``bucket_by``) always skip NaN,
+                so it's a no-op there.
         """
         self.window_size = window_size
         self.min_samples = min_samples
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
 
     @property
@@ -448,6 +493,7 @@ class RollingQuantile(_RollingBase):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         super().__init__(
             window_size=window_size,
@@ -455,6 +501,7 @@ class RollingQuantile(_RollingBase):
             global_=global_,
             bucket_by=bucket_by,
             time_agg=time_agg,
+            skipna=skipna,
         )
         self.p = p
 
@@ -464,6 +511,7 @@ class RollingQuantile(_RollingBase):
             p=self.p,
             window_size=self.window_size,
             min_samples=self.min_samples,
+            skipna=self.skipna is True,
         )
         return self
 
@@ -479,6 +527,7 @@ class _Seasonal_RollingBase(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         """
         Args:
@@ -507,10 +556,16 @@ class _Seasonal_RollingBase(_BaseLagTransform):
                 ``"mean"``, ``"min"``, ``"max"``. Requires ``global_`` or a ``bucket_by``
                 without the id column. Defaults to None, which treats each row as an
                 individual pooled sample.
+            skipna (bool, optional): Exclude NaN target values from the statistic
+                instead of propagating them, so they don't count toward the
+                window's sample count either. Defaults to None, which follows
+                ``allow_null_target`` on ``MLForecast.preprocess``/``fit``. Only
+                affects local (per-series) mode: pooled scopes always skip NaN.
         """
         self.season_length = season_length
         self.window_size = window_size
         self.min_samples = min_samples
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
 
     @property
@@ -556,6 +611,7 @@ class SeasonalRollingQuantile(_Seasonal_RollingBase):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         super().__init__(
             season_length=season_length,
@@ -564,6 +620,7 @@ class SeasonalRollingQuantile(_Seasonal_RollingBase):
             global_=global_,
             bucket_by=bucket_by,
             time_agg=time_agg,
+            skipna=skipna,
         )
         self.p = p
 
@@ -588,6 +645,10 @@ class _ExpandingBase(_BaseLagTransform):
             ``"mean"``, ``"min"``, ``"max"``. Requires ``global_`` or a ``bucket_by``
             without the id column. Defaults to None, which treats each row as an
             individual pooled sample.
+        skipna (bool, optional): Exclude NaN target values from the statistic
+            instead of propagating them. Defaults to None, which follows
+            ``allow_null_target`` on ``MLForecast.preprocess``/``fit``. Only affects
+            local (per-series) mode: pooled scopes always skip NaN.
     """
 
     def __init__(
@@ -595,7 +656,9 @@ class _ExpandingBase(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg)
 
     @property
@@ -642,11 +705,13 @@ class ExpandingQuantile(_ExpandingBase):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: Optional[str] = None,
+        skipna: Optional[bool] = None,
     ):
         super().__init__(
             global_=global_,
             bucket_by=bucket_by,
             time_agg=time_agg,
+            skipna=skipna,
         )
         self.p = p
 
@@ -682,6 +747,10 @@ class ExponentiallyWeightedMean(_BaseLagTransform):
             Defaults to ``"mean"``, which matches EWM's bucket-mean update rule: each
             timestamp contributes its bucket aggregate mean exactly once, regardless
             of how many rows aggregated there. ``None`` is not accepted.
+        skipna (bool, optional): Exclude NaN target values from the average instead
+            of propagating them. Defaults to None, which follows
+            ``allow_null_target`` on ``MLForecast.preprocess``/``fit``. Only affects
+            local (per-series) mode: pooled scopes always skip NaN.
     """
 
     _per_series_time_aggs = ("mean",)
@@ -698,8 +767,10 @@ class ExponentiallyWeightedMean(_BaseLagTransform):
         global_: bool = False,
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: str = "mean",
+        skipna: Optional[bool] = None,
     ):
         self.alpha = alpha
+        self.skipna = skipna
         self._init_pooled_scope(global_, bucket_by, time_agg, allow_none=False)
 
     @property
@@ -748,6 +819,10 @@ class Offset(_BaseLagTransform):
 
     def _get_configured_lag(self) -> int:
         return self.tfm._get_configured_lag() - self.n
+
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        # the wrapper takes no skipna of its own; the inner transform owns it
+        self.tfm._resolve_skipna(allow_null_target)
 
     def _pooled_leaves(self):
         return self.tfm._pooled_leaves()
@@ -813,6 +888,11 @@ class Combine(_BaseLagTransform):
 
     def update(self, ga: CoreGroupedArray) -> np.ndarray:
         return self.operator(self.tfm1.update(ga), self.tfm2.update(ga))
+
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        # the wrapper takes no skipna of its own; the inner transforms own it
+        self.tfm1._resolve_skipna(allow_null_target)
+        self.tfm2._resolve_skipna(allow_null_target)
 
     @property
     def update_samples(self):
