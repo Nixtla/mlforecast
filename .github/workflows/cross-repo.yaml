@@ -1,0 +1,92 @@
+name: cross-repo
+
+# Nightly runs against the packages mlforecast shares code with:
+# - upstream-dev: mlforecast's tests with utilsforecast and coreforecast from main.
+#   Also runs on PRs labelled `shared-layer`.
+# - conformalforecast: its mlforecast tests against this mlforecast, because it
+#   patches mlforecast internals.
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  pull_request:
+    branches: [main]
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-dev:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'shared-layer') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'shared-layer'))
+    # at job level, so a run skipped for an unrelated label doesn't cancel this one
+    concurrency:
+      group: ${{ github.workflow }}-upstream-dev-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # 7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      # Spark 4.1's Arrow support breaks on the runner's default JDK (24+)
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install dependencies
+        run: |
+          uv sync --group dev --extra dask --extra spark --extra ray
+          uv pip install \
+            "utilsforecast @ git+https://github.com/Nixtla/utilsforecast@main" \
+            "coreforecast @ git+https://github.com/Nixtla/coreforecast@main"
+
+      - name: Run pytest
+        env:
+          RAY_ENABLE_UV_RUN_RUNTIME_ENV: 0
+        run: uv run --no-sync pytest --timeout=600 --reruns=2 --reruns-delay=2 --only-rerun="Socket recv error"
+
+  conformalforecast:
+    if: github.event_name != 'pull_request'
+    # until conformalforecast stops using what #803 removed (predict's new_df, _cs_df)
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: mlforecast
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: Nixtla/conformalforecast
+          path: conformalforecast
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # 7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      # editable, so a released mlforecast of the same version can't stand in for it;
+      # statsforecast is needed to collect the polars backend tests
+      - name: Install dependencies
+        working-directory: conformalforecast
+        run: |
+          uv sync --group dev
+          uv pip install -e ../mlforecast statsforecast
+
+      - name: Run conformalforecast's mlforecast tests
+        working-directory: conformalforecast
+        run: uv run --no-sync pytest tests -k mlforecast --ignore=tests/integration/torch_isolated

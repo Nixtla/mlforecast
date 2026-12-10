@@ -240,12 +240,15 @@ def test_recursive_forecast_fitted_values_on_demand_h_matches_slow_baseline():
                     "unique_id": group.iloc[target_idx]["unique_id"],
                     "ds": group.iloc[target_idx]["ds"],
                     "y": group.iloc[target_idx]["y"],
-                    "h": h,
                     "LinearRegression": pred_last["LinearRegression"],
+                    "h": h,
                 }
             )
     expected = (
-        pd.DataFrame(rows).sort_values(["unique_id", "ds"]).reset_index(drop=True)
+        pd.DataFrame(rows)
+        .astype({"unique_id": df["unique_id"].dtype})
+        .sort_values(["unique_id", "ds"])
+        .reset_index(drop=True)
     )
 
     pd.testing.assert_frame_equal(fast, expected)
@@ -3171,6 +3174,274 @@ def test_forecast_fitted_values_with_dynamic_key(
     )
 
 
+def test_forecast_fitted_values_skips_origins_with_nan_steps():
+    # promo=1 rows only get a rolling mean after 3 of them, so a step of an
+    # origin can land on a NaN feature even when its first step doesn't
+    rows = []
+    for uid, n in [("s0", 37), ("s1", 40), ("s2", 45)]:
+        promo = np.zeros(n, dtype=int)
+        promo[::5] = 1
+        rows.append(
+            pd.DataFrame(
+                {
+                    "unique_id": uid,
+                    "ds": pd.date_range(end="2024-03-01", periods=n, freq="D"),
+                    "y": np.arange(n, dtype=float),
+                    "promo": promo,
+                    "brand": int(uid[-1]),
+                }
+            )
+        )
+    df = pd.concat(rows, ignore_index=True)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq="D",
+        lag_transforms={1: [RollingMean(3, bucket_by=["unique_id", "promo", "brand"])]},
+    )
+    fcst.fit(df, static_features=["brand"], fitted=True)
+    res = fcst.forecast_fitted_values(h=2)
+    assert not res.empty
+    assert res.notna().all().all()
+    last = res.iloc[-1]
+    series = df[df["unique_id"] == last["unique_id"]]
+    hist = series[series["ds"] <= last["ds"] - pd.Timedelta(days=2)]
+    future = series[series["ds"].between(hist["ds"].max(), last["ds"], "right")]
+    preds = fcst.transfer(hist).predict(2, X_df=future[["unique_id", "ds", "promo"]])
+    np.testing.assert_allclose(
+        preds["LinearRegression"].iloc[-1], last["LinearRegression"]
+    )
+
+
+@pytest.mark.parametrize(
+    "id_dtype",
+    [
+        "category",
+        pl.Categorical(),
+        pl.Categorical("lexical"),
+        pl.Enum(["id_2", "id_0", "id_1"]),
+    ],
+    ids=["pandas_category", "polars_physical", "polars_lexical", "polars_enum"],
+)
+def test_forecast_fitted_values_h_keeps_id_dtype(id_dtype):
+    df = generate_daily_series(3, min_length=30, max_length=40)
+    if id_dtype == "category":
+        freq = "D"
+    else:
+        freq = "1d"
+        df = pl.from_pandas(df).with_columns(
+            pl.col("unique_id").cast(pl.String).cast(id_dtype)
+        )
+    fcst = MLForecast(models=LinearRegression(), freq=freq, lags=[1, 2])
+    fcst.fit(df, fitted=True)
+    h1 = fcst.forecast_fitted_values(h=1)
+    h2 = fcst.forecast_fitted_values(h=2)
+    assert h2["unique_id"].dtype == h1["unique_id"].dtype
+    if isinstance(id_dtype, pl.Categorical):
+        assert h2["unique_id"].dtype.ordering == id_dtype.ordering
+    first_ids = lambda res: ufp.counts_by_id(res, "unique_id")["unique_id"]
+    assert list(first_ids(h2)) == list(first_ids(h1))
+
+
+def _int_ds(df):
+    return df.assign(ds=df.groupby("unique_id", observed=True).cumcount() + 1)
+
+
+def _freq(engine, int_ds=False):
+    return 1 if int_ds else ("D" if engine == "pandas" else "1d")
+
+
+def _on_demand_fit_frame(engine, ids="category", int_ds=False):
+    df = generate_daily_series(3, min_length=30, max_length=40)
+    if ids == "object":
+        df["unique_id"] = df["unique_id"].astype(object)
+    if int_ds:
+        df = _int_ds(df)
+    if engine == "polars":
+        df = pl.from_pandas(df).with_columns(
+            pl.col("unique_id").cast(pl.String).cast(pl.Categorical)
+        )
+    return df
+
+
+def _pd_superset(df):
+    extra = df[df["unique_id"] == "id_0"].assign(unique_id="id_extra")
+    return pd.concat([df.astype({"unique_id": object}), extra], ignore_index=True)
+
+
+def _pl_superset(df):
+    extra = df.filter(pl.col("unique_id") == "id_0").with_columns(
+        pl.lit("id_extra").cast(pl.Categorical).alias("unique_id")
+    )
+    return pl.concat([df, extra])
+
+
+@pytest.mark.parametrize(
+    "engine, fit_kwargs, make_train",
+    [
+        ("pandas", {}, lambda df: df.astype({"unique_id": str})),
+        ("pandas", {"ids": "object"}, lambda df: df.astype({"unique_id": "string"})),
+        ("pandas", {"ids": "object"}, lambda df: df.astype({"unique_id": "category"})),
+        ("pandas", {}, lambda df: df.astype({"ds": "datetime64[us]"})),
+        ("pandas", {"int_ds": True}, lambda df: df.astype({"ds": "int32"})),
+        (
+            "pandas",
+            {},
+            lambda df: df[df["unique_id"] != "id_0"].assign(
+                unique_id=lambda d: d["unique_id"].cat.remove_unused_categories()
+            ),
+        ),
+        ("pandas", {}, _pd_superset),
+        ("polars", {}, lambda df: df.with_columns(pl.col("unique_id").cast(pl.String))),
+        (
+            "polars",
+            {},
+            lambda df: df.with_columns(pl.col("ds").cast(pl.Datetime("us"))),
+        ),
+        (
+            "polars",
+            {"int_ds": True},
+            lambda df: df.with_columns(pl.col("ds").cast(pl.Int32)),
+        ),
+        ("polars", {}, _pl_superset),
+    ],
+)
+def test_forecast_fitted_values_h_casts_train_df_id_and_time(
+    engine, fit_kwargs, make_train
+):
+    df = _on_demand_fit_frame(engine, **fit_kwargs)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq=_freq(engine, fit_kwargs.get("int_ds", False)),
+        lags=[1, 7],
+    )
+    fcst.fit(df, fitted=True, cache_train_df=False)
+    train = make_train(df)
+    expected = fcst.forecast_fitted_values(h=2, train_df=df)
+    got = fcst.forecast_fitted_values(h=2, train_df=train)
+    if engine == "polars":
+        assert got.schema == expected.schema
+        expected, got = (
+            x.with_columns(pl.col("unique_id").cast(pl.String)).to_pandas()
+            for x in (expected, got)
+        )
+    ids = {str(uid) for uid in train["unique_id"].to_list()}
+    expected = expected[expected["unique_id"].astype(str).isin(ids)]
+    pd.testing.assert_frame_equal(got, expected.reset_index(drop=True))
+
+
+def _digit_ids(df):
+    return df.assign(unique_id=df["unique_id"].astype(str).str[-1])
+
+
+def _localize(tz):
+    return lambda df: df.assign(ds=df["ds"].dt.tz_localize(tz))
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize(
+    "make_fit, make_train",
+    [
+        (lambda df: df, _localize("UTC")),
+        (_localize("UTC"), lambda df: df),
+        (lambda df: df, _int_ds),
+        (_int_ds, lambda df: _int_ds(df).astype({"ds": "float64"})),
+        (_digit_ids, lambda df: _digit_ids(df).astype({"unique_id": int})),
+        (lambda df: _digit_ids(df).astype({"unique_id": int}), _digit_ids),
+    ],
+    ids=[
+        "naive-utc",
+        "utc-naive",
+        "datetime-int",
+        "int-float",
+        "str-int",
+        "int-str",
+    ],
+)
+def test_forecast_fitted_values_h_rejects_other_dtype(engine, make_fit, make_train):
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    fit_df, train = make_fit(df), make_train(df)
+    int_ds = pd.api.types.is_integer_dtype(fit_df["ds"])
+    if engine == "polars":
+        fit_df, train = pl.from_pandas(fit_df), pl.from_pandas(train)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq=_freq(engine, int_ds),
+        lags=[1],
+    )
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    with pytest.raises(ValueError, match="dtypes used in `fit`"):
+        fcst.forecast_fitted_values(h=2, train_df=train)
+
+
+@pytest.mark.parametrize(
+    "make_train",
+    [
+        lambda df: df.assign(ds=df["ds"].dt.tz_convert("Europe/London")),
+        lambda df: df.astype({"ds": "timestamp[us, tz=UTC][pyarrow]"}),
+        lambda df: df.assign(ds=df["ds"].astype("int64")),
+    ],
+    ids=["other-zone", "pyarrow", "int64-ns"],
+)
+def test_forecast_fitted_values_h_casts_train_df_time(make_train):
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    fit_df = df.assign(ds=df["ds"].dt.tz_localize("UTC"))
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    expected = fcst.forecast_fitted_values(h=2, train_df=fit_df)
+    got = fcst.forecast_fitted_values(h=2, train_df=make_train(fit_df))
+    pd.testing.assert_frame_equal(got, expected)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_forecast_fitted_values_h_without_origins_keeps_dtypes(engine):
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    if engine == "polars":
+        df = pl.from_pandas(df)
+    fcst = MLForecast(models=LinearRegression(), freq=_freq(engine), lags=[1])
+    fcst.fit(df, fitted=True)
+    h1 = fcst.forecast_fitted_values(h=1)
+    for res in (fcst.forecast_fitted_values(h=40), fcst.forecast_fitted_values(h=2)):
+        assert list(zip(res.columns, res.dtypes)) == list(zip(h1.columns, h1.dtypes))
+
+
+def test_forecast_fitted_values_h_ids_seen_in_fit():
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    short = df[df["unique_id"] == "id_1"].head(5)
+    fit_df = pd.concat([df[df["unique_id"] == "id_0"], short])
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[7])
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    # a fitted series too short for one-step values gives no rows
+    assert len(fcst.forecast_fitted_values(h=2, train_df=short)) == 0
+    unknown = short.assign(
+        unique_id=short["unique_id"].cat.rename_categories(["x", "y"])
+    )
+    with pytest.raises(ValueError, match="dtypes used in `fit`"):
+        fcst.forecast_fitted_values(h=2, train_df=unknown)
+    shifted = fit_df.assign(ds=fit_df["ds"] + pd.Timedelta(days=365))
+    with pytest.raises(ValueError, match=r"from `fit`\.$"):
+        fcst.forecast_fitted_values(h=2, train_df=shifted)
+
+
+@pytest.mark.parametrize("subset", [False, True])
+def test_forecast_fitted_values_h_keeps_fit_category_order(subset):
+    df = generate_daily_series(3, min_length=30, max_length=30)
+    fit_df = df.astype({"unique_id": str}).astype(
+        {"unique_id": pd.CategoricalDtype(["id_2", "id_0", "id_1"])}
+    )
+    train = df.astype({"unique_id": str})
+    if subset:
+        train = train[train["unique_id"] != "id_0"]
+    train = train.astype({"unique_id": "category"})
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
+    fcst.fit(fit_df, fitted=True, cache_train_df=False)
+    expected = fcst.forecast_fitted_values(h=2, train_df=fit_df)
+    if subset:
+        expected = expected[expected["unique_id"] != "id_0"].reset_index(drop=True)
+    got = fcst.forecast_fitted_values(h=2, train_df=train)
+    assert list(got["unique_id"].cat.categories) == ["id_2", "id_0", "id_1"]
+    pd.testing.assert_frame_equal(got, expected)
+
+
 def test_non_feature_cols_forecast_fitted_values_with_static(aux_cols_series):
     # the per-series history there has no static columns
     statics = _statics(aux_cols_series)
@@ -3301,11 +3572,13 @@ def test_null_times_raise(engine):
             series_with_nulls, n_windows=2, h=2, num_iterations=1
         ),
     ]
+    # utilsforecast main words this as "The time column ('ds') contains null values."
+    null_ds_msg = r"(ds column|time column \('ds'\)) contains null values"
     for call in calls:
-        with pytest.raises(ValueError, match="ds column contains null values"):
+        with pytest.raises(ValueError, match=null_ds_msg):
             call()
     fcst.fit(series)
-    with pytest.raises(ValueError, match="ds column contains null values"):
+    with pytest.raises(ValueError, match=null_ds_msg):
         fcst.update(series_with_nulls)
 
 
