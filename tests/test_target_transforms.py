@@ -491,3 +491,8 @@ def test_autoseasonality_and_differences_validation():
     with pytest.raises(ValueError) as exc_info:
         sc_exact.fit_transform(ga_one_short)
     assert "requires at least 5 observations" in str(exc_info.value)
+
+
+def test_differences_rejects_empty_differences():
+    with pytest.raises(ValueError, match="differences must not be empty"):
+        Differences([])
