@@ -205,3 +205,9 @@ def test_transform_and_update_consistency(grouped_array, tfm):
         tfm.transform(grouped_array)  # reset internal state
         updates2 = tfm.update(ga2)
         np.testing.assert_allclose(updates, updates2)
+
+
+@pytest.mark.parametrize("alpha", [0.0, -1.0, 1.5, float("nan")])
+def test_ewm_rejects_alpha_outside_unit_interval(alpha):
+    with pytest.raises(ValueError, match="alpha must be"):
+        ExponentiallyWeightedMean(alpha=alpha)
