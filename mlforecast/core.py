@@ -402,7 +402,14 @@ class TimeSeries:
                 raise ValueError("keys of lag_transforms must be positive integers.")
         self.date_features = [] if date_features is None else list(date_features)
         self.num_threads = num_threads
-        self.target_transforms = target_transforms
+        # fit stores its state on the transforms, so each instance keeps its own
+        # copies; otherwise fitting another instance built from the same objects
+        # would overwrite the state that the inverse transform here relies on
+        self.target_transforms = (
+            None
+            if target_transforms is None
+            else [tfm.clone() for tfm in target_transforms]
+        )
         if self.target_transforms is not None:
             for tfm in self.target_transforms:
                 if isinstance(tfm, _BaseGroupedArrayTargetTransform):
@@ -1713,20 +1720,17 @@ class TimeSeries:
     def _clone_cold(self) -> "TimeSeries":
         """A fresh instance with this one's constructor arguments and no fit state.
 
-        Target transforms are cloned unfitted: sharing them would let the
-        clone's fit clobber the state this instance's inverse transform relies
-        on, and the clone refits them anyway.
+        The constructor clones the target transforms unfitted, so fitting the
+        clone cannot clobber the state the inverse transform of this instance
+        relies on.
         """
-        target_transforms = None
-        if self.target_transforms is not None:
-            target_transforms = [tfm.clone() for tfm in self.target_transforms]
         return TimeSeries(
             freq=self.freq,
             lags=self.lags,
             lag_transforms=self.lag_transforms,
             date_features=self.date_features,
             num_threads=self.num_threads,
-            target_transforms=target_transforms,
+            target_transforms=self.target_transforms,
             lag_transforms_namer=self.lag_transforms_namer,
             date_features_as_dummies=self.date_features_as_dummies,
         )

@@ -150,8 +150,12 @@ def test_clone_warm_keeps_max_horizon_without_horizons():
 
 # differences
 def test_target_transform_differences(x):
-    ts = TimeSeries(freq=1, target_transforms=[Differences([1, 7])])
+    target_transforms = [Differences([1, 7])]
+    ts = TimeSeries(freq=1, target_transforms=target_transforms)
     ts._fit(x.iloc[:-14], id_col="id", time_col="ds", target_col="y")
+    # fitting an instance built from the same objects leaves ts untouched
+    other = TimeSeries(freq=1, target_transforms=target_transforms)
+    other._fit(x.iloc[:-3], id_col="id", time_col="ds", target_col="y")
     ts.as_numpy = False
     np.testing.assert_allclose(
         x["y"].diff(1).diff(7).values[:-14],
@@ -2789,8 +2793,7 @@ def test_update_failure_restores_target_transforms_in_place():
         def update(self, _ga):
             raise RuntimeError("update failed")
 
-    diffs = Differences([1])
-    tfms = (diffs, Failing())
+    tfms = (Differences([1]), Failing())
     ts = TimeSeries(freq=1, lags=[1], target_transforms=tfms)
     ts.fit_transform(
         _update_validation_df("pandas"),
@@ -2799,6 +2802,7 @@ def test_update_failure_restores_target_transforms_in_place():
         target_col="y",
         static_features=[],
     )
+    diffs = ts.target_transforms[0]
     tails = copy.deepcopy(diffs.scalers_[0].tails_)
     new = pd.DataFrame({"unique_id": ["a", "b"], "ds": [5, 5], "y": [5.0, 50.0]})
     with pytest.raises(RuntimeError, match="update failed"):
