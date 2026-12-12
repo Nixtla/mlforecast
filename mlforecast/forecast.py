@@ -1878,7 +1878,8 @@ class MLForecast:
                 )
             n_series = self.ts.ga.n_groups
         else:
-            missing_ids = set(ids) - cs_ids
+            requested_ids = set(ids)
+            missing_ids = requested_ids - cs_ids
             if missing_ids:
                 raise ValueError(
                     "Prediction intervals are only available for series seen during "
@@ -1887,7 +1888,7 @@ class MLForecast:
             scores = ufp.filter_with_mask(
                 scores, ufp.is_in(scores[self.ts.id_col], ids)
             )
-            n_series = len(ids)
+            n_series = len(requested_ids)
         _check_scores_horizon(pi.h, h, _REFIT_FIX_H)
         return _get_conformal_method(pi.method)(
             forecasts,

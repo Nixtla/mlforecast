@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
+from sklearn.dummy import DummyRegressor
 
 from mlforecast import MLForecast
 from mlforecast.forecast import _get_conformal_method
@@ -84,6 +85,21 @@ def test_conformal_method():
 # ---------------------------------------------------------------------------
 # Prediction interval integration tests
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("method", ["conformal_distribution", "conformal_error"])
+@pytest.mark.parametrize("frame", [pd.DataFrame, pl.DataFrame])
+def test_prediction_intervals_repeated_ids(method, frame):
+    df = frame({
+        "unique_id": ["a"] * 10 + ["b"] * 10 + ["c"] * 10,
+        "ds": list(range(10)) * 3,
+        "y": [1.0] * 10 + [5.0] * 10 + [10.0] * 10,
+    })
+    model = MLForecast(models=DummyRegressor(), freq=1, lags=[1])
+    model.fit(df, prediction_intervals=PredictionIntervals(h=2, method=method))
+    expected = model.predict(2, ids=["c", "a"], level=[80])
+    actual = model.predict(2, ids=["c", "a", "c"], level=[80])
+    assert actual.equals(expected)
+
 
 def test_prediction_intervals_lower_horizon(fcst_with_intervals):
     """Test we can forecast horizon lower than h with prediction intervals."""
