@@ -815,12 +815,11 @@ class _PooledKernel:
     #: re-gather from the raw observations; only the accumulator-carrying
     #: kernels (Expanding*, EWM) need priming at all.
     primes_state: bool = True
-    #: whether the bucket key holds the id column; set when the state is built.
-    id_in_key: bool = False
 
-    def __init__(self, tfm):
+    def __init__(self, tfm, id_col: Optional[str] = None):
         self.tfm = tfm
         self.lag = tfm._core_tfm.lag
+        self._min_samples = float(tfm._resolved_min_samples(id_col=id_col))
 
     def make_inner(self) -> Dict[str, Any]:
         raise NotImplementedError
@@ -846,14 +845,7 @@ class _PooledKernel:
         return None
 
     def min_samples(self) -> float:
-        ms = getattr(self.tfm, "min_samples", None)
-        if ms is not None:
-            return float(ms)
-        # a bucket keyed by the id holds a single series, so requiring a full
-        # window of observations would blank out most of the partition
-        if self.id_in_key:
-            return 1.0
-        return float(getattr(self.tfm, "window_size", 1))
+        return self._min_samples
 
     def combine(
         self,
@@ -1032,9 +1024,6 @@ class _ExpandingKernel(_PooledKernel):
 
     def _inner(self, cls, lag=None, **kw):
         return cls(lag=self.lag if lag is None else lag, **kw)
-
-    def min_samples(self):
-        return 1.0
 
     def fit_from_store(self, store, inner=None):
         """Running statistics over each bucket's occupied cells, read at ``t - lag``.
@@ -1373,9 +1362,6 @@ class _ExpandingRowKernel(_RowKernel):
     def window_bounds(self, rows, bucket, ordinal):
         return rows.indptr[bucket], rows.search(bucket, ordinal - self.lag, "right")
 
-    def min_samples(self):
-        return 1.0
-
 
 class RollingQuantileK(_RollingRowKernel):
     def stat(self, mat):
@@ -1469,7 +1455,7 @@ def base_channels(kernel_channels: Sequence[str], time_agg: Optional[str]) -> Se
     return set(kernel_channels) | {"count"}
 
 
-def get_kernel(tfm) -> _PooledKernel:
+def get_kernel(tfm, id_col: Optional[str] = None) -> _PooledKernel:
     """The kernel for a transform, resolved along its class hierarchy.
 
     So a user subclass of a supported transform is pooled like its parent,
@@ -1478,7 +1464,7 @@ def get_kernel(tfm) -> _PooledKernel:
     for cls in type(tfm).__mro__:
         kernel_cls = _KERNELS.get(cls.__name__)
         if kernel_cls is not None:
-            return kernel_cls(tfm)
+            return kernel_cls(tfm, id_col=id_col)
     raise NotImplementedError(
         f"{type(tfm).__name__!r} does not support pooled "
         "(global_/bucket_by) computation. Supported: " + ", ".join(sorted(_KERNELS))

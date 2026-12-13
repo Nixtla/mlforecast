@@ -1082,15 +1082,7 @@ class TimeSeries:
                         "static columns, so each bucket is a single series. Please "
                         f"use {leaf._per_series_hint()} instead. Found in: {name}."
                     )
-                if (
-                    leaf.time_agg is not None
-                    and leaf.time_agg not in leaf._per_series_time_aggs
-                ):
-                    raise ValueError(
-                        f"time_agg requires a bucket_by without '{id_col}', "
-                        "since each (bucket, timestamp) has a single row. "
-                        f"Found in: {name}."
-                    )
+                leaf._validate_time_agg(id_col=id_col, feature_name=name)
         for key, leaves in self._get_pooled_tfms().items():
             if all(c in static_cols for c in key):
                 continue
@@ -1151,8 +1143,7 @@ class TimeSeries:
             needed: Set[str] = set()
             needs_rows = False
             for leaf in leaves:
-                leaf._pooled_kernel = get_kernel(leaf)
-                leaf._pooled_kernel.id_in_key = self.id_col in key
+                leaf._pooled_kernel = get_kernel(leaf, id_col=self.id_col)
                 leaf._pooled_inner = leaf._pooled_kernel.make_inner()
                 if leaf._pooled_kernel.needs_rows:
                     # gathers the raw rows; a state of only these keeps no block
