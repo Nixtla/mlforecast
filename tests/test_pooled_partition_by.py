@@ -17,6 +17,7 @@ from mlforecast.lag_transforms import (
     LookupLag,
     Offset,
     RollingMean,
+    SeasonalRollingMean,
 )
 
 
@@ -76,6 +77,7 @@ def test_global_and_bucket_by_exclusive():
     "make_tfm",
     [
         lambda bucket_by: RollingMean(3, bucket_by=bucket_by),
+        lambda bucket_by: SeasonalRollingMean(2, 3, bucket_by=bucket_by),
         lambda bucket_by: ExpandingMean(bucket_by=bucket_by),
         lambda bucket_by: ExponentiallyWeightedMean(0.5, bucket_by=bucket_by),
     ],
@@ -87,7 +89,10 @@ def test_empty_bucket_by_raises(make_tfm, bucket_by):
 
 
 def test_time_agg_requires_pooled_scope():
-    with pytest.raises(ValueError, match="pooled scope"):
+    with pytest.raises(
+        ValueError,
+        match="time_agg requires a pooled scope: global_=True or bucket_by without the id column",
+    ):
         RollingMean(3, time_agg="sum")
     # EWM's default time_agg is allowed per series
     ExponentiallyWeightedMean(0.5)
@@ -142,7 +147,13 @@ def test_feature_names(tfm, name):
         (LookupLag(bucket_by=["unique_id"]), "use `Lag` instead"),
         (
             RollingMean(3, bucket_by=["unique_id", "promo"], time_agg="sum"),
-            "time_agg requires a bucket_by without",
+            "time_agg requires a pooled scope: global_=True or bucket_by without 'unique_id'",
+        ),
+        (
+            ExponentiallyWeightedMean(
+                0.5, bucket_by=["unique_id", "promo"], time_agg="sum"
+            ),
+            "time_agg requires a pooled scope: global_=True or bucket_by without 'unique_id'",
         ),
         (
             Offset(RollingMean(3, bucket_by=["unique_id"]), 1),
