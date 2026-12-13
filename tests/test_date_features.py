@@ -158,6 +158,46 @@ def test_dummies(engine):
     assert list(save_feats.get_features().columns) == fcst.ts.features
 
 
+def _weekday_with_nulls(dates):
+    if isinstance(dates, pd.DatetimeIndex):
+        values = np.asarray(dates.dayofweek, dtype=float)
+        values[values == 0] = np.nan
+        return values
+    return pl.when(dates.dt.weekday() == 1).then(None).otherwise(
+        dates.dt.weekday().cast(pl.Float64)
+    )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_dropna_removes_missing_callable_date_features(engine):
+    series = generate_daily_series(2, min_length=14, max_length=14, seed=0)
+    expected = series.loc[
+        series.groupby("unique_id", observed=True).cumcount().gt(0)
+        & series["ds"].dt.dayofweek.ne(0),
+        ["unique_id", "ds"],
+    ]
+    data = pl.from_pandas(series) if engine == "polars" else series
+    freq = "1d" if engine == "polars" else "D"
+    fcst = MLForecast(
+        models=[LinearRegression()],
+        freq=freq,
+        lags=[1],
+        date_features=[_weekday_with_nulls],
+    )
+
+    prep = fcst.preprocess(data, dropna=True)
+    actual = prep.to_pandas() if engine == "polars" else prep
+    assert not actual["_weekday_with_nulls"].isna().any()
+    assert list(zip(actual["unique_id"].astype(str), actual["ds"])) == list(
+        zip(expected["unique_id"].astype(str), expected["ds"])
+    )
+    X, y = fcst.preprocess(data, dropna=True, return_X_y=True)
+    X = X.to_pandas() if engine == "polars" else X
+    assert len(X) == len(y) == len(expected)
+    assert not X["_weekday_with_nulls"].isna().any()
+    fcst.fit(data, dropna=True)
+
+
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 def test_null_dates_raise(engine):
     dates = pd.Series(pd.to_datetime(["2020-01-01", None, "2020-03-01"]))
