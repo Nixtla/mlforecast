@@ -102,7 +102,8 @@ select = ["F", "ARG", "TID251"]
 "warnings.warn".msg = "Use mlforecast._warnings._warn so the warning points to the user's code."
 
 [tool.ruff.lint.per-file-ignores]
-"!mlforecast/**" = ["TID251", "ARG"]
+"!mlforecast/**" = ["TID251"]
+"tests/**" = ["ARG"]
 "mlforecast/_warnings.py" = ["TID251"]
 
 [tool.importlinter]
