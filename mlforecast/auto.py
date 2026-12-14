@@ -20,6 +20,7 @@ __all__ = [
 ]
 
 
+import dataclasses
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -492,7 +493,7 @@ class AutoMLForecast:
             optimize_kwargs (dict, optional): Keyword arguments to be passed to the optuna.Study.optimize method.
                 Defaults to None.
             fitted (bool): Whether to compute the fitted values when retraining the best model. Defaults to False.
-            prediction_intervals: Configuration to calibrate prediction intervals when retraining the best model.
+            prediction_intervals: Configuration to calibrate prediction intervals when retraining the best model. Its `h` defaults to `h`.
 
         Returns:
             (AutoMLForecast): object with best models and optimization results
@@ -541,6 +542,8 @@ class AutoMLForecast:
                     input_size=input_size,
                 )
             )
+        if prediction_intervals is not None and prediction_intervals.h is None:
+            prediction_intervals = dataclasses.replace(prediction_intervals, h=h)
         for name, auto_model in self.models.items():
 
             def config_fn(trial: optuna.Trial) -> Dict[str, Any]:

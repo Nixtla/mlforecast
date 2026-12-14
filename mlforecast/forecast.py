@@ -2,6 +2,7 @@ __all__ = ["MLForecast"]
 
 
 import copy
+import dataclasses
 import warnings
 import re
 from pathlib import Path
@@ -62,17 +63,18 @@ from .conformal_prediction import (
     TransferMethod,
     TransferResult,
     TransferState,
-    _add_transfer_intervals,
-    _apply_scale_alignment,
+    _SignedSplit,
+    _assign_bounds,
+    _add_mean,
+    _offsets,
     _floor_series_scales,
+    _residuals_by_series,
     _robust_scale_ratio,
     _raw_series_scales,
-    _rescale_interval_columns,
-    get_conformal_method,
-    compute_conformity_scores,
+    _signed_residuals,
+    _warn_biased,
 )
-
-_get_conformal_method = get_conformal_method  # backward compat
+from ._common.intervals import ResolvedIntervals, format_level, interval_quantiles
 
 
 def _ensure_h_int64(res):
@@ -838,37 +840,19 @@ class MLForecast:
         self._transfer_ = None
         return self
 
-    def _conformity_scores(
+    def _calibrate(
         self,
         df: DFType,
+        intervals: ResolvedIntervals,
         id_col: str,
         time_col: str,
         target_col: str,
-        static_features: Optional[List[str]] = None,
-        dropna: bool = True,
-        keep_last_n: Optional[int] = None,
-        max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
-        horizon_features: Optional[Dict[int, List[str]]] = None,
-        horizon_feature_templates: Optional[List[str]] = None,
-        n_windows: int = 2,
-        h: int = 1,
-        as_numpy: bool = False,
-        *,
-        non_feature_cols: Optional[List[str]] = None,
-    ) -> DFType:
-        """Compute conformity scores.
-
-        We need at least two cross validation errors to compute
-        quantiles for prediction intervals (`n_windows=2`).
-
-        The exception is raised by the PredictionIntervals data class.
-
-        In this simplest case, we assume the width of the interval
-        is the same for all the forecasting horizon (`h=1`).
-        """
+        **cv_kwargs: Any,
+    ) -> Calibration:
+        """Signed residuals of a cross validation that fits the models once."""
         min_size = ufp.counts_by_id(df, id_col)["counts"].min()
-        min_samples = h * n_windows + 1
+        h, n_windows = intervals.h, intervals.n_windows
+        min_samples = h + (n_windows - 1) * intervals.step_size + 1
         if min_size < min_samples:
             raise ValueError(
                 "Minimum required samples in each serie for the prediction intervals "
@@ -882,23 +866,29 @@ class MLForecast:
             df=df,
             n_windows=n_windows,
             h=h,
+            step_size=intervals.step_size,
             refit=False,
             id_col=id_col,
             time_col=time_col,
             target_col=target_col,
-            static_features=static_features,
-            non_feature_cols=non_feature_cols,
-            dropna=dropna,
-            keep_last_n=keep_last_n,
-            max_horizon=max_horizon,
-            horizons=horizons,
-            horizon_features=horizon_features,
-            horizon_feature_templates=horizon_feature_templates,
             prediction_intervals=None,
-            as_numpy=as_numpy,
+            **cv_kwargs,
         )
-        return compute_conformity_scores(
-            cv_results, list(self.models.keys()), target_col
+        uids, residuals = _residuals_by_series(
+            cv_results, list(self.models.keys()), id_col, target_col, n_windows, h
+        )
+        source_scales = _raw_series_scales(
+            df=df,
+            id_col=id_col,
+            time_col=time_col,
+            target_col=target_col,
+            methods=("mad", "std"),
+        )
+        return Calibration(
+            residuals=residuals,
+            uids=uids,
+            method=intervals.method,
+            source_scales=source_scales,
         )
 
     def _invert_transforms_fitted(self, df: DFType) -> DFType:
@@ -1335,8 +1325,24 @@ class MLForecast:
         self.prediction_intervals = prediction_intervals
         self._calibration_ = None
         if prediction_intervals is not None:
-            scores = self._conformity_scores(
+            internal_horizons, known_h = _validate_horizon_params(max_horizon, horizons)
+            intervals = prediction_intervals.resolve(known_h)
+            if internal_horizons is not None and not set(range(intervals.h)) <= set(
+                internal_horizons
+            ):
+                fix = (
+                    f"Pass `PredictionIntervals(h=...)` with h <= {known_h}."
+                    if horizons is None
+                    else "Use `max_horizon` instead of `horizons`, or "
+                    "`PredictionIntervals(h=1)`."
+                )
+                raise ValueError(
+                    "Prediction intervals require a model for every step of their "
+                    f"`h`. {fix}"
+                )
+            self._calibration_ = self._calibrate(
                 df=df,
+                intervals=intervals,
                 id_col=id_col,
                 time_col=time_col,
                 target_col=target_col,
@@ -1348,18 +1354,8 @@ class MLForecast:
                 horizons=horizons,
                 horizon_features=horizon_features,
                 horizon_feature_templates=horizon_feature_templates,
-                n_windows=prediction_intervals.n_windows,
-                h=prediction_intervals.h,
                 as_numpy=as_numpy,
             )
-            source_scales = _raw_series_scales(
-                df=df,
-                id_col=id_col,
-                time_col=time_col,
-                target_col=target_col,
-                methods=("mad", "std"),
-            )
-            self._calibration_ = Calibration(scores=scores, source_scales=source_scales)
         # When max_horizon or horizons is set, use generator factory approach
         if max_horizon is not None or horizons is not None:
             # Preprocess to get DataFrame with expanded targets
@@ -1571,7 +1567,7 @@ class MLForecast:
             res = ufp.add_insample_levels(
                 res,
                 models=list(self.models_.keys()),
-                level=level,
+                level=[format_level(lv) for lv in level],
                 id_col=self.ts.id_col,
                 target_col=self.ts.target_col,
             )
@@ -1679,33 +1675,33 @@ class MLForecast:
 
     def _adapt(self, df: DFType, method: TransferMethod) -> TransferResult:
         """Adapt the source calibration to `df`."""
-        pi = self.prediction_intervals
+        calibration = self._calibration_
         train_ends = self._train_ends_
         model_names = list(self.models.keys())
+        target_col = self.ts.target_col
         if isinstance(method, Recalibration):
             if method.h is not None:
                 h = method.h
-            elif pi is not None:
-                h = pi.h
+            elif calibration is not None:
+                h = calibration.h
             else:
                 raise ValueError(
                     "`Recalibration` requires that the model was fit with "
                     "`prediction_intervals=PredictionIntervals(...)` or an explicit "
                     "`Recalibration(h=...)`."
                 )
-            n_windows = method.n_windows or (pi.n_windows if pi is not None else 2)
+            n_windows = method.n_windows or (
+                calibration.n_windows if calibration is not None else 2
+            )
             backtest_results = _frozen_backtest(
                 self, df, n_windows, h, method.step_size, train_ends
             )
+            residuals = _signed_residuals(backtest_results, model_names, target_col)
             return TransferResult(
-                cs_df=compute_conformity_scores(
-                    backtest_results, model_names, self.ts.target_col, signed=True
-                ),
-                h=h,
-                signed=True,
+                residuals={m: r.reshape(-1, h) for m, r in residuals.items()},
+                method=_SignedSplit(),
             )
-        calibration = self._calibration_
-        if pi is None or calibration is None:
+        if calibration is None:
             raise ValueError(
                 f"`{type(method).__name__}` requires that the model was fit with "
                 "`prediction_intervals=PredictionIntervals(...)`."
@@ -1714,25 +1710,24 @@ class MLForecast:
             backtest_results = _frozen_backtest(
                 self,
                 df,
-                method.n_windows or pi.n_windows,
-                pi.h,
+                method.n_windows or calibration.n_windows,
+                calibration.h,
                 method.step_size,
                 train_ends,
             )
-            target_cs_df = compute_conformity_scores(
-                backtest_results, model_names, self.ts.target_col
-            )
-            scaled = ufp.copy_if_pandas(calibration.scores, deep=False)
+            target = _signed_residuals(backtest_results, model_names, target_col)
+            residuals = {}
             for model in model_names:
-                src = calibration.scores[model].to_numpy().astype(float)
-                tgt = target_cs_df[model].to_numpy().astype(float)
-                scaled = ufp.assign_columns(
-                    scaled, model, src * _robust_scale_ratio(src, tgt)
+                src = calibration.residuals[model]
+                ratio = _robust_scale_ratio(
+                    np.abs(src.ravel(), dtype=np.float64),
+                    np.abs(target[model], dtype=np.float64),
                 )
-            return TransferResult(cs_df=scaled, h=pi.h)
+                residuals[model] = src * ratio
+            return TransferResult(residuals=residuals, method=calibration.method)
         estimator = method.scale_estimator
         raw_target = _raw_series_scales(
-            df, self.ts.id_col, self.ts.time_col, self.ts.target_col, (estimator,)
+            df, self.ts.id_col, self.ts.time_col, target_col, (estimator,)
         )
         target_scales = _floor_series_scales(raw_target[estimator], floor_factor=1e-3)
         source_scales = _floor_series_scales(
@@ -1740,11 +1735,13 @@ class MLForecast:
             floor_factor=1e-3,
             kind="Training series",
         )
+        inv_scales = 1.0 / np.array([source_scales[uid] for uid in calibration.uids])
         return TransferResult(
-            cs_df=_apply_scale_alignment(
-                calibration.scores, model_names, self.ts.id_col, source_scales
-            ),
-            h=pi.h,
+            residuals={
+                m: r * inv_scales[:, None, None]
+                for m, r in calibration.residuals.items()
+            },
+            method=calibration.method,
             target_scales=target_scales,
         )
 
@@ -1796,19 +1793,32 @@ class MLForecast:
             if state is not None:
                 assert state.result is not None
                 forecasts = self._add_intervals_from_transfer(
-                    forecasts, state.result, sorted(level), h
+                    forecasts, state.result, level, h
                 )
-            elif self._calibration_ is None or self.prediction_intervals is None:
+            elif self._calibration_ is None:
                 warn_msg = (
                     "Please rerun the `fit` method passing a proper value "
                     "to prediction intervals to compute them."
                 )
                 _warn(warn_msg)
             else:
-                forecasts = self._add_intervals_from_fit(
-                    forecasts, sorted(level), h, ids
-                )
+                forecasts = self._add_intervals_from_fit(forecasts, level, h)
         return forecasts
+
+    def _series_ids(
+        self, forecasts: DFType, h: int, cs_h: int
+    ) -> Tuple[List[Any], int]:
+        """Ids of the series in `forecasts` and their number of consecutive rows each."""
+        ids = nw.from_native(forecasts[self.ts.id_col], series_only=True)
+        uids = ids.unique(maintain_order=True).to_list()
+        n_steps = len(ids) // max(len(uids), 1)
+        if len(uids) * n_steps != len(ids) or (n_steps != h and cs_h != 1):
+            raise ValueError(
+                "Prediction intervals require a forecast for every step of the "
+                "horizon, which models trained only for some `horizons` don't produce. "
+                "Calibrate with `PredictionIntervals(h=1)` for intervals of constant width."
+            )
+        return uids, n_steps
 
     def _add_intervals_from_transfer(
         self,
@@ -1817,88 +1827,75 @@ class MLForecast:
         level: List[Union[int, float]],
         h: int,
     ) -> DFType:
-        if result.signed:
-            fix_h = "pass `Recalibration(h=h)` to `transfer`"
-            method = "signed"
-        else:
-            assert self.prediction_intervals is not None
-            fix_h = _REFIT_FIX_H
-            method = self.prediction_intervals.method
-        _check_scores_horizon(result.h, h, fix_h)
-        model_names = list(self.models.keys())
-        # the scores are pooled over the calibration set, so `ids` only selects
-        # which forecasts to return
-        forecasts = _add_transfer_intervals(
-            forecasts,
-            result.cs_df,
-            model_names=model_names,
-            level=level,
-            horizon=h,
-            cs_h=result.h,
-            method=method,
+        fix_h = (
+            "pass `Recalibration(h=h)` to `transfer`" if result.signed else _REFIT_FIX_H
         )
-        if result.target_scales is None:
-            return forecasts
-        # Per-series σ_tgt scaling: multiply interval half-widths by σ_tgt_j.
-        # Scores are already normalized by σ_src_i, so quantiles are on the
-        # normalized scale; rescaling by σ_tgt_j gives per-series correct widths.
-        codes, uniques = pd.factorize(forecasts[self.ts.id_col].to_numpy())
-        missing = [uid for uid in uniques if uid not in result.target_scales]
-        if missing:
-            raise ValueError(
-                f"Series {missing} were added after `transfer`, so they "
-                "have no scale estimate. Call `transfer` with their "
-                "history to compute their prediction intervals."
+        _check_scores_horizon(result.h, h, fix_h)
+        ids, n_steps = self._series_ids(forecasts, h, result.h)
+        scales = None
+        if result.target_scales is not None:
+            missing = [uid for uid in ids if uid not in result.target_scales]
+            if missing:
+                raise ValueError(
+                    f"Series {missing} were added after `transfer`, so they "
+                    "have no scale estimate. Call `transfer` with their "
+                    "history to compute their prediction intervals."
+                )
+            scales = np.array([result.target_scales[uid] for uid in ids])[:, None]
+        quantiles = interval_quantiles(level)
+        forecasts = ufp.copy_if_pandas(forecasts, deep=False)
+        for model in self.models:
+            # the residuals are pooled over the calibration set, so the
+            # offsets from the point forecast are the same for every series
+            residuals = result.residuals[model]
+            offsets = _offsets(
+                result.method,
+                residuals.reshape(1, -1, residuals.shape[-1]),
+                quantiles,
+                n_steps,
             )
-        sigma_tgt = np.array(
-            [result.target_scales[uid] for uid in uniques], dtype=float
-        )[codes]
-        return _rescale_interval_columns(forecasts, model_names, level, sigma_tgt)
+            if result.signed:
+                _warn_biased(offsets[:, 0], level)
+            mean = forecasts[model].to_numpy().reshape(len(ids), n_steps)
+            if scales is not None:
+                offsets = offsets * scales
+            bounds = _add_mean(offsets, mean)
+            forecasts = _assign_bounds(forecasts, model, level, bounds)
+        return forecasts
 
     def _add_intervals_from_fit(
         self,
         forecasts: DFType,
         level: List[Union[int, float]],
         h: int,
-        ids: Optional[List[str]],
     ) -> DFType:
         calibration = self._calibration_
-        pi = self.prediction_intervals
-        assert calibration is not None and pi is not None
-        scores = calibration.scores
-        cs_ids = set(
-            nw.from_native(scores, eager_only=True)[self.ts.id_col].unique().to_list()
-        )
-        if ids is None:
-            if cs_ids != set(self.ts.uids):
-                raise ValueError(
-                    "Prediction intervals were calibrated on a different set of series "
-                    "than the current forecasting state. Please rerun `fit` before "
-                    "requesting intervals."
-                )
-            n_series = self.ts.ga.n_groups
-        else:
-            missing_ids = set(ids) - cs_ids
-            if missing_ids:
-                raise ValueError(
-                    "Prediction intervals are only available for series seen during "
-                    f"interval calibration. Missing ids: {missing_ids}."
-                )
-            scores = ufp.filter_with_mask(
-                scores, ufp.is_in(scores[self.ts.id_col], ids)
+        assert calibration is not None
+        _check_scores_horizon(calibration.h, h, _REFIT_FIX_H)
+        ids, n_steps = self._series_ids(forecasts, h, calibration.h)
+        idxs = pd.Index(calibration.uids).get_indexer(ids)
+        if (idxs < 0).any():
+            missing = [uid for uid, i in zip(ids, idxs) if i < 0]
+            raise ValueError(
+                "Prediction intervals are only available for series seen during "
+                f"interval calibration. Missing ids: {missing}."
             )
-            n_series = len(ids)
-        _check_scores_horizon(pi.h, h, _REFIT_FIX_H)
-        return _get_conformal_method(pi.method)(
-            forecasts,
-            scores,
-            model_names=list(self.models.keys()),
-            level=level,
-            cs_h=pi.h,
-            cs_n_windows=pi.n_windows,
-            n_series=n_series,
-            horizon=h,
+        same_order = (
+            idxs.size == len(calibration.uids) and (idxs == np.arange(idxs.size)).all()
         )
+        quantiles = interval_quantiles(level)
+        forecasts = ufp.copy_if_pandas(forecasts, deep=False)
+        for model in self.models:
+            residuals = calibration.residuals[model]
+            if residuals.shape[-1] != 1:
+                residuals = residuals[..., :n_steps]
+            if not same_order:
+                residuals = residuals[idxs]
+            mean = forecasts[model].to_numpy().reshape(len(ids), n_steps)
+            offsets = _offsets(calibration.method, residuals, quantiles, n_steps)
+            bounds = _add_mean(offsets, mean)
+            forecasts = _assign_bounds(forecasts, model, level, bounds)
+        return forecasts
 
     def _add_intervals_to_calibrated(
         self, forecasts: DFType, level: List[Union[int, float]], h: int
@@ -1908,12 +1905,9 @@ class MLForecast:
         Also returns the ids of the series without intervals."""
         assert self._calibration_ is not None
         id_col = self.ts.id_col
-        scores_ids = self._calibration_.scores[id_col]
-        cs_ids = nw.from_native(scores_ids, series_only=True).unique().to_list()
-        calibrated = ufp.is_in(forecasts[id_col], cs_ids)
+        calibrated = ufp.is_in(forecasts[id_col], self._calibration_.uids)
         seen = ufp.filter_with_mask(forecasts, calibrated)
-        ids = nw.from_native(seen[id_col], series_only=True).unique(maintain_order=True)
-        seen = self._add_intervals_from_fit(seen, level, h, ids.to_list())
+        seen = self._add_intervals_from_fit(seen, level, h)
         unseen = ufp.filter_with_mask(forecasts, ~calibrated)
         unseen_ids = nw.from_native(unseen[id_col], series_only=True)
         out = nw.concat([nw.from_native(seen), nw.from_native(unseen)], how="diagonal")
@@ -1991,6 +1985,8 @@ class MLForecast:
         if validate_data:
             self._validate_data(df, id_col, time_col)
 
+        if prediction_intervals is not None and prediction_intervals.h is None:
+            prediction_intervals = dataclasses.replace(prediction_intervals, h=h)
         results = []
         cv_models = []
         cv_fitted_values = []
@@ -2121,7 +2117,7 @@ class MLForecast:
                     if frozen_intervals:
                         assert level is not None
                         y_pred, unseen_ids = fcst._add_intervals_to_calibrated(
-                            y_pred, sorted(level), h
+                            y_pred, level, h
                         )
                         uncalibrated.update(dict.fromkeys(unseen_ids))
                 y_pred = ufp.join(y_pred, cutoffs, on=id_col, how="left")

@@ -7,16 +7,22 @@ __all__ = [
 ]
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import coreforecast.scalers as core_scalers
 import narwhals as nw
 import numpy as np
-import pandas as pd
 import utilsforecast.processing as ufp
 from coreforecast.grouped_array import GroupedArray as CoreGroupedArray
 from utilsforecast.compat import DFType
 
+from ._common.intervals import (
+    ConformalMethod,
+    PredictionIntervals,
+    _sorted_levels,
+    conformal_quantile,
+    model_cols,
+)
 from ._warnings import _warn
 
 
@@ -90,39 +96,6 @@ class ScaleAlignment:
 TransferMethod = Union[Recalibration, ErrorScaling, ScaleAlignment]
 
 
-class PredictionIntervals:
-    """Class for storing prediction intervals metadata information."""
-
-    def __init__(
-        self,
-        n_windows: int = 2,
-        h: int = 1,
-        method: str = "conformal_distribution",
-    ):
-        """
-        Args:
-            n_windows (int): Number of cross validation windows used to compute the conformity scores. Defaults to 2.
-            h (int): Forecast horizon of each cross validation window. Defaults to 1.
-            method (str): ``'conformal_distribution'`` or ``'conformal_error'``. Defaults to 'conformal_distribution'.
-        """
-        if n_windows < 2:
-            raise ValueError(
-                "You need at least two windows to compute conformal intervals"
-            )
-        allowed_methods = ["conformal_error", "conformal_distribution"]
-        if method not in allowed_methods:
-            raise ValueError(f"method must be one of {allowed_methods}")
-        self.n_windows = n_windows
-        self.h = h
-        self.method = method
-
-    def __repr__(self):
-        return (
-            f"PredictionIntervals(n_windows={self.n_windows}, h={self.h}, "
-            f"method='{self.method}')"
-        )
-
-
 def _raw_series_scales(
     df: DFType,
     id_col: str,
@@ -174,251 +147,54 @@ def _floor_series_scales(raw: Dict, floor_factor: float, kind: str = "Series") -
     return floored
 
 
-def _apply_scale_alignment(
-    cs_df: DFType,
-    model_names: List[str],
-    id_col: str,
-    source_scales: Dict,
-) -> DFType:
-    """Normalize source residuals by per-series source scale.
+@dataclass
+class Calibration:
+    """Signed residuals of the training series, computed at fit."""
 
-    For each source row: normalized_residual = residual / σ̂_src(uid).
-    The per-target-series σ̂_tgt multiplication is applied post-hoc in
-    ``predict()`` after the quantile step.  Returns a copy; does not mutate.
-    """
-    cs_df = ufp.copy_if_pandas(cs_df, deep=False)
-    uid_arr = cs_df[id_col].to_numpy()
-    # hash-based factorization: avoids np.unique's O(n log n) sort on string ids
-    codes, uniques = pd.factorize(uid_arr)
-    unique_norm = np.array([1.0 / source_scales[uid] for uid in uniques], dtype=float)
-    norm_scales = unique_norm[codes]
-    for model in model_names:
-        vals = cs_df[model].to_numpy().astype(float) * norm_scales
-        cs_df = ufp.assign_columns(cs_df, model, vals)
-    return cs_df
+    residuals: Dict[str, np.ndarray]  # model -> (n_series, n_windows, h), y - ŷ
+    uids: List[Any]  # ids of the series, in the order of the residuals
+    method: ConformalMethod
+    source_scales: Dict[str, Dict]  # estimator -> uid -> raw scale
+
+    @property
+    def n_windows(self) -> int:
+        return next(iter(self.residuals.values())).shape[1]
+
+    @property
+    def h(self) -> int:
+        return next(iter(self.residuals.values())).shape[-1]
 
 
-def _rescale_interval_columns(
-    fcst_df: DFType,
-    model_names: List[str],
-    level: List[Union[int, float]],
-    sigma_tgt: np.ndarray,
-) -> DFType:
-    """Multiply interval half-widths by per-row σ̂_tgt, one assignment per column."""
-    fcst_df = ufp.copy_if_pandas(fcst_df, deep=False)
-    for model_name in model_names:
-        mean_arr = fcst_df[model_name].to_numpy().astype(float)
-        for lv in level:
-            for direction in ("lo", "hi"):
-                col = f"{model_name}-{direction}-{lv}"
-                offset = fcst_df[col].to_numpy().astype(float) - mean_arr
-                fcst_df = ufp.assign_columns(
-                    fcst_df, col, mean_arr + offset * sigma_tgt
-                )
-    return fcst_df
+@dataclass(frozen=True)
+class _SignedSplit:
+    """Separate lower and upper conformal quantiles of the signed residuals, so that
+    a biased model shifts the interval rather than merely widening it."""
 
+    name: ClassVar[str] = "signed"
 
-def _add_conformal_distribution_intervals(
-    fcst_df: DFType,
-    cs_df: DFType,
-    model_names: List[str],
-    level: List[Union[int, float]],
-    cs_n_windows: int,
-    cs_h: int,
-    n_series: int,
-    horizon: int,
-) -> DFType:
-    """
-    Adds conformal intervals to a `fcst_df` based on conformal scores `cs_df`.
-    `level` should be already sorted. This strategy creates forecasts paths
-    based on errors and calculate quantiles using those paths.
-    """
-    fcst_df = ufp.copy_if_pandas(fcst_df, deep=False)
-    alphas = [100 - lv for lv in level]
-    cuts = [alpha / 200 for alpha in reversed(alphas)]
-    cuts.extend(1 - alpha / 200 for alpha in alphas)
-    for model in model_names:
-        scores = cs_df[model].to_numpy().reshape(cs_n_windows, n_series, cs_h)
-        # restrict scores to horizon
-        scores = scores[:, :, :horizon]
-        mean = fcst_df[model].to_numpy().reshape(1, n_series, -1)
-        paths = np.vstack([mean - scores, mean + scores])
-        quantiles = np.quantile(paths, cuts, axis=0)
-        quantiles = quantiles.reshape(len(cuts), -1).T
-        lo_cols = [f"{model}-lo-{lv}" for lv in reversed(level)]
-        hi_cols = [f"{model}-hi-{lv}" for lv in level]
-        out_cols = lo_cols + hi_cols
-        fcst_df = ufp.assign_columns(fcst_df, out_cols, quantiles)
-    return fcst_df
-
-
-def _add_conformal_error_intervals(
-    fcst_df: DFType,
-    cs_df: DFType,
-    model_names: List[str],
-    level: List[Union[int, float]],
-    cs_n_windows: int,
-    cs_h: int,
-    n_series: int,
-    horizon: int,
-) -> DFType:
-    """
-    Adds conformal intervals to a `fcst_df` based on conformal scores `cs_df`.
-    `level` should be already sorted. This startegy creates prediction intervals
-    based on the absolute errors.
-    """
-    fcst_df = ufp.copy_if_pandas(fcst_df, deep=False)
-    cuts = [lv / 100 for lv in level]
-    for model in model_names:
-        mean = fcst_df[model].to_numpy().ravel()
-        scores = cs_df[model].to_numpy().reshape(cs_n_windows, n_series, cs_h)
-        # restrict scores to horizon
-        scores = scores[:, :, :horizon]
-        quantiles = np.quantile(scores, cuts, axis=0)
-        quantiles = quantiles.reshape(len(cuts), -1)
-        lo_cols = [f"{model}-lo-{lv}" for lv in reversed(level)]
-        hi_cols = [f"{model}-hi-{lv}" for lv in level]
-        quantiles = np.vstack([mean - quantiles[::-1], mean + quantiles]).T
-        columns = lo_cols + hi_cols
-        fcst_df = ufp.assign_columns(fcst_df, columns, quantiles)
-    return fcst_df
-
-
-def _add_transfer_intervals(
-    fcst_df: DFType,
-    cs_df: DFType,
-    model_names: List[str],
-    level: List[Union[int, float]],
-    horizon: int,
-    cs_h: int,
-    method: str,
-) -> DFType:
-    """Add prediction intervals from conformity scores pooled over every calibration series.
-
-    `method` is ``'signed'`` for signed scores (y − pred), or the
-    ``PredictionIntervals.method`` of absolute scores. Signed scores use separate
-    lower and upper quantiles, so that a systematically biased transferred model
-    shifts the interval rather than merely widening it.
-
-    When ``cs_h == 1`` but ``horizon > 1`` (calibration was done with 1-step ahead
-    cross-validation), the same constant-width interval is broadcast across all
-    horizon steps, matching the behaviour of the regular conformal methods in that
-    case.
-
-    With signed scores, emits UserWarning when the interval lies entirely above or
-    below the point forecast (both quantiles have the same sign), indicating severe
-    source-model bias on the target domain.
-    """
-    fcst_df = ufp.copy_if_pandas(fcst_df, deep=False)
-    # level is pre-sorted ascending (e.g. [80, 90, 95])
-    # lo cols: reversed levels (widest first) → [lo-95, lo-90, lo-80]
-    # hi cols: ascending levels (narrowest first) → [hi-80, hi-90, hi-95]
-    lo_cuts = [((100 - lv) / 100) / 2 for lv in reversed(level)]
-    hi_cuts = [1 - ((100 - lv) / 100) / 2 for lv in level]
-    all_cuts = lo_cuts + hi_cuts
-
-    for model in model_names:
-        mean = fcst_df[model].to_numpy().ravel()
-        scores = cs_df[model].to_numpy().astype(float).reshape(-1, cs_h)[:, :horizon]
-        # (n_cuts, horizon), or (n_cuts, 1) broadcast to every step when cs_h=1
-        if method == "signed":
-            q_per_horizon = np.quantile(scores, all_cuts, axis=0)
-            n_lo = len(lo_cuts)
-            q_hi_vals = q_per_horizon[n_lo:]  # (n_hi_cuts, horizon)
-            q_lo_vals = q_per_horizon[:n_lo]  # (n_lo_cuts, horizon)
-            for i, lv in enumerate(level):
-                q_hi_lv = q_hi_vals[i]  # upper quantile for this level
-                q_lo_lv = q_lo_vals[-(i + 1)]  # matching lower quantile
-                if np.all(q_hi_lv < 0):
-                    _warn(
-                        f"Recalibration level={lv}: upper quantile is negative across "
-                        "all horizon steps — interval lies entirely below point forecasts. "
-                        "The transferred model systematically over-predicts on the target domain."
-                    )
-                elif np.all(q_lo_lv > 0):
-                    _warn(
-                        f"Recalibration level={lv}: lower quantile is positive across "
-                        "all horizon steps — interval lies entirely above point forecasts. "
-                        "The transferred model systematically under-predicts on the target domain."
-                    )
-        elif method == "conformal_distribution":
-            q_per_horizon = np.quantile(np.vstack([-scores, scores]), all_cuts, axis=0)
-        else:
-            q = np.quantile(scores, [lv / 100 for lv in level], axis=0)
-            q_per_horizon = np.vstack([-q[::-1], q])
-
-        # Apply: lo = pred + q_lo, hi = pred + q_hi, broadcast per horizon step
-        n_target = len(mean) // horizon
-        mean_2d = mean.reshape(n_target, horizon)
-        quantiles = (
-            (q_per_horizon[:, np.newaxis, :] + mean_2d[np.newaxis, :, :])
-            .reshape(len(all_cuts), -1)
-            .T
-        )  # (n_target * horizon, n_cuts)
-
-        out_cols = [f"{model}-lo-{lv}" for lv in reversed(level)] + [
-            f"{model}-hi-{lv}" for lv in level
-        ]
-        fcst_df = ufp.assign_columns(fcst_df, out_cols, quantiles)
-
-    return fcst_df
-
-
-_INTERVAL_METHODS: Dict[str, Callable[..., Any]] = {
-    "conformal_distribution": _add_conformal_distribution_intervals,
-    "conformal_error": _add_conformal_error_intervals,
-}
-
-
-def get_conformal_method(method: str) -> Callable[..., Any]:
-    if method not in _INTERVAL_METHODS:
-        raise ValueError(
-            f"prediction intervals method {method} not supported "
-            f"please choose one of {', '.join(_INTERVAL_METHODS.keys())}"
+    def bounds(
+        self, mean: np.ndarray, residuals: np.ndarray, quantiles: np.ndarray
+    ) -> np.ndarray:
+        return mean + conformal_quantile(
+            residuals, quantiles, upper=quantiles >= 0.5, axis=1
         )
-    return _INTERVAL_METHODS[method]
-
-
-def compute_conformity_scores(
-    cv_results: DFType,
-    model_names: List[str],
-    target_col: str,
-    signed: bool = False,
-) -> DFType:
-    """Compute conformity scores over CV folds.
-
-    Args:
-        cv_results: Cross-validation output with actual and predicted columns.
-        model_names: Names of model columns to convert to errors.
-        target_col: Name of the target column (dropped from output).
-        signed: If True, compute signed errors (y - pred). If False (default),
-            compute absolute errors |pred - target|.
-    """
-    for model in model_names:
-        if signed:
-            err = cv_results[target_col] - cv_results[model]
-        else:
-            err = abs(cv_results[model] - cv_results[target_col])
-        cv_results = ufp.assign_columns(cv_results, model, err)
-    return ufp.drop_columns(cv_results, target_col)
 
 
 @dataclass
 class TransferResult:
     """Calibration adapted to the series passed to ``MLForecast.transfer``."""
 
-    cs_df: DFType
-    h: int
-    signed: bool = False
+    residuals: Dict[str, np.ndarray]  # model -> (..., h), pooled over every series
+    method: ConformalMethod
     target_scales: Optional[Dict[str, float]] = None  # uid -> sigma_tgt
 
+    @property
+    def h(self) -> int:
+        return next(iter(self.residuals.values())).shape[-1]
 
-@dataclass
-class Calibration:
-    """Conformity scores and per-series scales of the training series, computed at fit."""
-
-    scores: DFType
-    source_scales: Dict[str, Dict]  # estimator -> uid -> raw scale
+    @property
+    def signed(self) -> bool:
+        return isinstance(self.method, _SignedSplit)
 
 
 @dataclass
@@ -428,12 +204,97 @@ class TransferState:
     result: Optional[TransferResult] = None
 
 
+def _signed_residuals(
+    results: DFType, model_names: List[str], target_col: str
+) -> Dict[str, np.ndarray]:
+    y = results[target_col].to_numpy()
+    return {m: y - results[m].to_numpy() for m in model_names}
+
+
+def _residuals_by_series(
+    cv_results: DFType,
+    model_names: List[str],
+    id_col: str,
+    target_col: str,
+    n_windows: int,
+    h: int,
+) -> Tuple[List[Any], Dict[str, np.ndarray]]:
+    """Ids of the series and residuals of each model, (n_series, n_windows, h).
+
+    The rows of `cv_results` are sorted by window, then series, then time."""
+    n_rows = len(cv_results)
+    n_series = n_rows // (n_windows * h)
+    # fit checks that every step of h is forecast
+    assert n_series * n_windows * h == n_rows
+    ids = nw.from_native(cv_results[id_col], series_only=True)
+    uids = ids[: n_series * h].gather_every(h).to_list()
+    residuals = {
+        m: np.ascontiguousarray(r.reshape(n_windows, n_series, h).transpose(1, 0, 2))
+        for m, r in _signed_residuals(cv_results, model_names, target_col).items()
+    }
+    return uids, residuals
+
+
+def _offsets(
+    method: ConformalMethod,
+    residuals: np.ndarray,
+    quantiles: np.ndarray,
+    n_steps: int,
+) -> np.ndarray:
+    """Bounds around a zero mean, (n_q, n_series, n_steps), or (n_q, n_series, 1)
+    if calibrated with h=1, to be broadcast over the steps. The bounds move with the mean."""
+    if residuals.shape[-1] != 1:
+        residuals = residuals[..., :n_steps]
+    zero = np.zeros(residuals.shape[::2], dtype=residuals.dtype)
+    return method.bounds(zero, residuals, quantiles)
+
+
+def _add_mean(offsets: np.ndarray, mean: np.ndarray) -> np.ndarray:
+    """offsets + mean, in place when the result has the shape and dtype of `offsets`."""
+    if offsets.shape == np.broadcast_shapes(
+        offsets.shape, mean.shape
+    ) and offsets.dtype == np.result_type(offsets, mean):
+        offsets += mean
+        return offsets
+    return offsets + mean
+
+
+def _assign_bounds(
+    fcst_df: DFType,
+    model: str,
+    level: Sequence[Union[int, float]],
+    bounds: np.ndarray,
+) -> DFType:
+    """Adds the interval columns of `model` from its bounds, (n_q, n_series, h)."""
+    cols = model_cols(model, level=level)[1:]
+    return ufp.assign_columns(fcst_df, cols, bounds.reshape(len(cols), -1).T)
+
+
+def _warn_biased(offsets: np.ndarray, level: Sequence[Union[int, float]]) -> None:
+    """Warns about the levels whose interval excludes the point forecast at every step."""
+    levels = _sorted_levels(level)
+    n = len(levels)
+    for i, lv in enumerate(levels):
+        if np.all(offsets[n + i] < 0):
+            _warn(
+                f"Recalibration level={lv}: upper quantile is negative across "
+                "all horizon steps — interval lies entirely below point forecasts. "
+                "The transferred model systematically over-predicts on the target domain."
+            )
+        elif np.all(offsets[n - 1 - i] > 0):
+            _warn(
+                f"Recalibration level={lv}: lower quantile is positive across "
+                "all horizon steps — interval lies entirely above point forecasts. "
+                "The transferred model systematically under-predicts on the target domain."
+            )
+
+
 def _robust_scale_ratio(src: np.ndarray, tgt: np.ndarray) -> float:
     """IQR(|tgt_errors|) / IQR(|src_errors|) with std and constant fallbacks."""
-    src_abs = np.abs(src)
-    tgt_abs = np.abs(tgt)
-    iqr_src = float(np.percentile(src_abs, 75) - np.percentile(src_abs, 25))
-    iqr_tgt = float(np.percentile(tgt_abs, 75) - np.percentile(tgt_abs, 25))
+    q25_src, q75_src = np.percentile(np.abs(src), [25, 75])
+    q25_tgt, q75_tgt = np.percentile(np.abs(tgt), [25, 75])
+    iqr_src = float(q75_src - q25_src)
+    iqr_tgt = float(q75_tgt - q25_tgt)
     if iqr_src >= 1e-10 and iqr_tgt >= 1e-10:
         return iqr_tgt / iqr_src
     # Fallback 1: std ratio
