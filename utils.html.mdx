@@ -149,25 +149,16 @@ test_fail(lambda: generate_prices_for_series(series), contains='equal ends')
 ### `PredictionIntervals`
 
 ```python
-PredictionIntervals(n_windows=2, h=None, step_size=None, method='conformal_distribution')
+PredictionIntervals(n_windows=2, h=1, method='conformal_distribution')
 ```
 
-Settings of the conformal prediction intervals.
+Class for storing prediction intervals metadata information.
 
 **Parameters:**
 
 Name | Type | Description | Default
 ---- | ---- | ----------- | -------
-`n_windows` | <code>[int](#int)</code> | Number of cross validation windows used to compute the conformity scores, at least 2. Defaults to 2. | <code>2</code>
-`h` | <code>[int](#int)</code> | Forecast horizon of each cross validation window. Defaults to None, the horizon known when fitting: the `h` of cross validation, or `max_horizon`/the largest of `horizons` for direct models. | <code>None</code>
-`step_size` | <code>[int](#int)</code> | Step size between the cross validation windows. Defaults to None (equal to `h`). | <code>None</code>
-`method` | <code>str or conformal method</code> | ``'conformal_distribution'``, ``'conformal_error'``, or any object with a `name` and a `bounds(mean, residuals, quantiles)` method. Defaults to 'conformal_distribution'. | <code>'conformal_distribution'</code>
-
-#### `PredictionIntervals.resolve`
-
-```python
-resolve(known_h)
-```
-
-h=None takes known_h, the horizon known at fit. If there's none, raises and asks for h.
+`n_windows` | <code>[int](#int)</code> | Number of cross validation windows used to compute the conformity scores. Defaults to 2. | <code>2</code>
+`h` | <code>[int](#int)</code> | Forecast horizon of each cross validation window. Defaults to 1. | <code>1</code>
+`method` | <code>[str](#str)</code> | ``'conformal_distribution'`` or ``'conformal_error'``. Defaults to 'conformal_distribution'. | <code>'conformal_distribution'</code>
 
