@@ -1,12 +1,19 @@
 fail_fast: true
 
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.18
+  - repo: local
     hooks:
       - id: ruff-check
+        name: ruff check
+        entry: uv run --frozen ruff check --force-exclude --fix
+        language: system
+        types_or: [python, pyi]
         files: ^(mlforecast|tests)/
       - id: ruff-format
+        name: ruff format
+        entry: uv run --frozen ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
         files: ^(mlforecast|tests)/
 
   - repo: https://github.com/pre-commit/mirrors-mypy
