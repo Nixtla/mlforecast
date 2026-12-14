@@ -1445,6 +1445,8 @@ class TimeSeries:
     ) -> pd.DataFrame:
         data = {}
         for col in x_cols:
+            if col in data:
+                continue
             if col in new_cols:
                 data[col] = new_cols[col]
             else:
@@ -1452,7 +1454,8 @@ class TimeSeries:
                 # copied either way, so X never shares memory with the input
                 data[col] = values.copy() if row_mask is None else values[row_mask]
         index = df.index if row_mask is None else df.index[row_mask]
-        return pd.DataFrame(data, index=index, copy=False)
+        # columns keeps repeated names, which the dict alone would collapse
+        return pd.DataFrame(data, index=index, columns=x_cols, copy=False)
 
     def _transform_per_horizon(
         self,
