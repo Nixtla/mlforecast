@@ -2,6 +2,7 @@ __all__ = ["TimeSeries"]
 
 
 import copy
+import numbers
 import inspect
 import reprlib
 from collections import Counter, OrderedDict
@@ -176,14 +177,19 @@ def _date_feature_name(feature: DateFeature) -> str:
     return feature
 
 
+def _is_int(x: Any) -> bool:
+    return isinstance(x, numbers.Integral) and not isinstance(x, bool)
+
+
 def _validate_horizon_params(
-    max_horizon: Optional[int], horizons: Optional[List[int]]
+    max_horizon: Optional[int], horizons: Union[int, List[int], None]
 ) -> Tuple[Optional[List[int]], Optional[int]]:
     """Validate and normalize horizon parameters.
 
     Args:
         max_horizon: Train models for all horizons 1 to max_horizon.
-        horizons: Train models only for specific horizons (1-indexed).
+        horizons: Train models for horizons 1 to `horizons` (int) or only for
+            specific horizons (list, 1-indexed).
 
     Returns:
         Tuple of (internal_horizons, effective_max_horizon):
@@ -193,12 +199,23 @@ def _validate_horizon_params(
     if max_horizon is not None and horizons is not None:
         raise ValueError("Cannot specify both 'max_horizon' and 'horizons'")
 
+    if isinstance(horizons, numbers.Integral) and not isinstance(horizons, bool):
+        if horizons < 1:
+            raise ValueError("`horizons` must be a positive integer")
+        max_horizon, horizons = int(horizons), None
+
     if horizons is not None:
+        # iterators are rejected: fit validates `horizons` more than once
+        if not isinstance(horizons, Iterable) or isinstance(horizons, (str, Iterator)):
+            raise ValueError(
+                "`horizons` must be a positive integer or a list of positive integers"
+            )
+        horizons = list(horizons)
         if not horizons:
             raise ValueError("'horizons' cannot be empty")
-        if not all(isinstance(h, int) and h > 0 for h in horizons):
+        if not all(_is_int(h) and h > 0 for h in horizons):
             raise ValueError("All horizons must be positive integers")
-        horizons = sorted(set(horizons))  # dedupe and sort
+        horizons = sorted({int(h) for h in horizons})  # dedupe and sort
         return [h - 1 for h in horizons], max(horizons)  # 0-indexed, max
 
     if max_horizon is not None:
@@ -1248,7 +1265,7 @@ class TimeSeries:
         df: DFType,
         dropna: bool = True,
         max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
+        horizons: Union[int, List[int], None] = None,
         return_X_y: bool = False,
         as_numpy: bool = False,
     ) -> DFType:
@@ -1260,7 +1277,8 @@ class TimeSeries:
             df: Input dataframe
             dropna: Drop rows with missing values
             max_horizon: Train models for all horizons 1 to max_horizon
-            horizons: Train models only for specific horizons (1-indexed)
+            horizons: Train models for horizons 1 to `horizons` (int) or only
+                for specific 1-indexed horizons (list)
             return_X_y: Return tuple of (X, y) instead of dataframe
             as_numpy: Convert X to numpy array
         """
@@ -1481,7 +1499,7 @@ class TimeSeries:
             as_numpy: Whether to convert X to numpy array
 
         Yields:
-            Tuple of (horizon_index, X, y) where horizon_index is 0-indexed
+            Tuple of (horizon, X, y) where horizon is 1-indexed
         """
         exog_cols = self._dynamic_exog_cols
         exog_cols_set = set(exog_cols)
@@ -1583,7 +1601,7 @@ class TimeSeries:
             if as_numpy:
                 X_h = ufp.to_numpy(X_h)
 
-            yield h, X_h, y_h
+            yield h + 1, X_h, y_h
 
     def fit_transform(
         self,
@@ -1595,7 +1613,7 @@ class TimeSeries:
         dropna: bool = True,
         keep_last_n: Optional[int] = None,
         max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
+        horizons: Union[int, List[int], None] = None,
         return_X_y: bool = False,
         as_numpy: bool = False,
         weight_col: Optional[str] = None,
@@ -1611,8 +1629,9 @@ class TimeSeries:
 
         Args:
             max_horizon: Train models for all horizons 1 to max_horizon.
-            horizons: Train models only for specific horizons (1-indexed).
-                      Mutually exclusive with max_horizon.
+            horizons: Train models for horizons 1 to `horizons` (int) or only
+                for specific 1-indexed horizons (list). Mutually exclusive with
+                max_horizon.
             horizon_features: Mapping of 1-indexed horizons to the dynamic
                 exogenous columns each horizon's model uses.
             non_feature_cols: Columns of `data` that aren't passed to the models.
@@ -1649,7 +1668,7 @@ class TimeSeries:
         keep_last_n: Optional[int] = None,
         weight_col: Optional[str] = None,
         max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
+        horizons: Union[int, List[int], None] = None,
         as_numpy: Optional[bool] = None,
         horizon_features: Optional[Dict[int, List[str]]] = None,
         trim: bool = True,
@@ -1677,8 +1696,9 @@ class TimeSeries:
             max_horizon: Horizon the models were trained for (one model per
                 horizon). Leave None for recursive models; when None, any value
                 from a previous fit on this instance is preserved.
-            horizons: Specific 1-indexed horizons the models were trained for.
-                Mutually exclusive with max_horizon.
+            horizons: Horizons the models were trained for: 1 to `horizons`
+                (int) or specific 1-indexed horizons (list). Mutually exclusive
+                with max_horizon.
             as_numpy: Whether prediction passes a numpy array to the model
                 instead of a dataframe. When None, any value from a previous
                 fit is preserved (False for a fresh instance).
@@ -2110,7 +2130,7 @@ class TimeSeries:
         assert self.max_horizon is not None
         if horizon > self.max_horizon:
             raise ValueError(
-                f"horizon must be at most max_horizon ({self.max_horizon})"
+                f"h must be at most the largest trained horizon ({self.max_horizon})"
             )
 
         # Determine horizons to predict based on _horizons (sparse) or all up to horizon
@@ -2207,7 +2227,7 @@ class TimeSeries:
                                 h, common_exog_cols, horizon_exog_map, exog_cols
                             )
                             model_x = new_x[h_cols]
-                    horizon_model = model[h]
+                    horizon_model = model[h + 1]
                     # sklearn models consume pandas/numpy; native conversion at the model boundary
                     if isinstance(horizon_model, CatBoostRegressor) and isinstance(
                         model_x, pl_DataFrame

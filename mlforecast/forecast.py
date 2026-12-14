@@ -42,6 +42,7 @@ from mlforecast.core import (
     _name_models,
     _get_dynamic_exog_cols,
     _resolve_static_features,
+    _is_int,
     _validate_horizon_params,
 )
 
@@ -419,29 +420,18 @@ class MLForecast:
         time_col: str,
         target_col: str,
         static_features: Optional[List[str]],
-        max_horizon: Optional[int],
-        horizons: Optional[List[int]],
-        horizon_features: Optional[Dict[int, List[str]]],
-        horizon_feature_templates: Optional[List[str]],
+        horizons: Union[int, List[int], None],
+        horizon_features: Union[Dict[int, List[str]], List[str], None],
         weight_col: Optional[str],
         non_feature_cols: Optional[List[str]],
     ) -> Dict[int, List[str]]:
-        if horizon_features is not None and horizon_feature_templates is not None:
-            raise ValueError(
-                "Only one of `horizon_features` and `horizon_feature_templates` can be provided."
-            )
-        if horizon_features is None and horizon_feature_templates is None:
+        if horizon_features is None:
             return {}
-        if max_horizon is None and horizons is None:
-            arg_name = (
-                "`horizon_features`"
-                if horizon_features is not None
-                else "`horizon_feature_templates`"
-            )
+        if horizons is None:
             raise ValueError(
-                f"{arg_name} is only supported when using `max_horizon` or `horizons`."
+                "`horizon_features` is only supported when using `horizons`."
             )
-        _, effective_max_horizon = _validate_horizon_params(max_horizon, horizons)
+        _, effective_max_horizon = _validate_horizon_params(None, horizons)
         assert effective_max_horizon is not None
         exog_cols = self._get_dynamic_exog_cols(
             list(df.columns),
@@ -453,17 +443,14 @@ class MLForecast:
             weight_col=weight_col,
         )
         exog_col_set = set(exog_cols)
-        if horizon_features is not None:
-            if not isinstance(horizon_features, dict):
-                raise ValueError(
-                    "`horizon_features` must be a dictionary that maps horizons to feature lists."
-                )
+        if isinstance(horizon_features, dict):
             resolved = {}
             for horizon, cols in horizon_features.items():
-                if not isinstance(horizon, int) or horizon <= 0:
+                if not _is_int(horizon) or horizon <= 0:
                     raise ValueError(
                         "`horizon_features` keys must be positive integers."
                     )
+                horizon = int(horizon)
                 if horizon > effective_max_horizon:
                     raise ValueError(
                         f"`horizon_features` includes horizon {horizon}, but the maximum configured horizon is {effective_max_horizon}."
@@ -480,17 +467,16 @@ class MLForecast:
                         "This entry has no effect and can be removed."
                     )
                 resolved[horizon] = list(dict.fromkeys(cols))
-        else:
-            templates = list(horizon_feature_templates or [])
+        elif isinstance(horizon_features, (list, tuple)):
             compiled_patterns = []
-            for template in templates:
+            for template in horizon_features:
                 if not isinstance(template, str):
                     raise ValueError(
-                        "All entries in `horizon_feature_templates` must be strings."
+                        "All templates in `horizon_features` must be strings."
                     )
                 if template.count("{h}") != 1:
                     raise ValueError(
-                        "Each template in `horizon_feature_templates` must include exactly one '{h}' placeholder."
+                        "Each template in `horizon_features` must include exactly one '{h}' placeholder."
                     )
                 pattern_str = (
                     "^"
@@ -519,11 +505,16 @@ class MLForecast:
                 if matched_horizon is not None:
                     resolved.setdefault(matched_horizon, []).append(col)
                     matched_cols.add(col)
-            if templates and not matched_cols:
+            if horizon_features and not matched_cols:
                 raise ValueError(
-                    "No dynamic exogenous columns matched `horizon_feature_templates`. "
+                    "No dynamic exogenous columns matched the `horizon_features` templates. "
                     "Please verify the template patterns."
                 )
+        else:
+            raise ValueError(
+                "`horizon_features` must be a dictionary that maps horizons to feature lists "
+                "or a list of templates."
+            )
         unknown_cols = sorted(
             {
                 col
@@ -543,21 +534,19 @@ class MLForecast:
     def preprocess(
         self,
         df: DFType,
+        *,
         id_col: str = "unique_id",
         time_col: str = "ds",
         target_col: str = "y",
         static_features: Optional[List[str]] = None,
         dropna: bool = True,
         keep_last_n: Optional[int] = None,
-        max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
-        horizon_features: Optional[Dict[int, List[str]]] = None,
-        horizon_feature_templates: Optional[List[str]] = None,
+        horizons: Union[int, List[int], None] = None,
+        horizon_features: Union[Dict[int, List[str]], List[str], None] = None,
         return_X_y: bool = False,
         as_numpy: bool = False,
         weight_col: Optional[str] = None,
         validate_data: bool = True,
-        *,
         non_feature_cols: Optional[List[str]] = None,
     ) -> Union[DFType, Tuple[DFType, np.ndarray]]:
         """Add the features to `data`.
@@ -570,13 +559,10 @@ class MLForecast:
             static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
-            max_horizon (int, optional): Train this many models, where each model will predict a specific horizon. Defaults to None.
-            horizons (list of int, optional): Train models only for specific horizons (1-indexed). Mutually exclusive with max_horizon. Defaults to None.
-            horizon_features (dict of int to list of str, optional): Explicit mapping of 1-indexed horizons to dynamic exogenous columns.
-                Only supported when using `max_horizon` or `horizons`. Defaults to None.
-            horizon_feature_templates (list of str, optional): Template patterns for horizon-specific dynamic exogenous features.
-                Each template must include exactly one '{h}' placeholder (1-indexed), for example: ['feature_h{h}'].
-                Acts as shorthand for `horizon_features` and is only supported when using `max_horizon` or `horizons`. Defaults to None.
+            horizons (int or list of int, optional): Build one target per horizon for direct models instead of a single recursive target. An int builds horizons 1 to `horizons`, a list only those horizons (1-indexed), e.g. `[7, 14]`. Defaults to None.
+            horizon_features (dict of int to list of str or list of str, optional): Horizon-specific dynamic exogenous features.
+                A dict explicitly maps 1-indexed horizons to columns. A list holds templates with exactly one '{h}' placeholder (1-indexed), e.g. ['feature_h{h}'].
+                Only supported when using `horizons`. Defaults to None.
             return_X_y (bool): Return a tuple with the features and the target. If False will return a single dataframe. Defaults to False.
             as_numpy (bool): Cast features to numpy array. Only works for `return_X_y=True`. Defaults to False.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
@@ -595,10 +581,8 @@ class MLForecast:
             target_col=target_col,
             static_features=static_features,
             non_feature_cols=non_feature_cols,
-            max_horizon=max_horizon,
             horizons=horizons,
             horizon_features=horizon_features,
-            horizon_feature_templates=horizon_feature_templates,
             weight_col=weight_col,
         )
 
@@ -611,7 +595,6 @@ class MLForecast:
             non_feature_cols=non_feature_cols,
             dropna=dropna,
             keep_last_n=keep_last_n,
-            max_horizon=max_horizon,
             horizons=horizons,
             return_X_y=return_X_y,
             as_numpy=as_numpy,
@@ -624,19 +607,17 @@ class MLForecast:
     def history_warmup(
         self,
         df: DFType,
+        *,
         id_col: str = "unique_id",
         time_col: str = "ds",
         target_col: str = "y",
         static_features: Optional[List[str]] = None,
         keep_last_n: Optional[int] = None,
         weight_col: Optional[str] = None,
-        max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
-        horizon_features: Optional[Dict[int, List[str]]] = None,
-        horizon_feature_templates: Optional[List[str]] = None,
+        horizons: Union[int, List[int], None] = None,
+        horizon_features: Union[Dict[int, List[str]], List[str], None] = None,
         as_numpy: Optional[bool] = None,
         validate_data: bool = True,
-        *,
         non_feature_cols: Optional[List[str]] = None,
     ) -> "MLForecast":
         """Build the internal state from `df` without computing the features.
@@ -662,10 +643,8 @@ class MLForecast:
             static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Inferred from the transforms when None. Defaults to None.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
-            max_horizon (int, optional): Horizon the models were trained for when using one model per horizon. Leave None for recursive models; when None, any value from a previous fit is preserved. Defaults to None.
-            horizons (list of int, optional): Specific 1-indexed horizons the models were trained for. Mutually exclusive with max_horizon. Defaults to None.
-            horizon_features (dict of int to list of str, optional): Explicit mapping of 1-indexed horizons to dynamic exogenous columns the models were trained with. When None, any mapping from a previous fit is preserved. Defaults to None.
-            horizon_feature_templates (list of str, optional): Template patterns for horizon-specific dynamic exogenous features, e.g. ['feature_h{h}']. Defaults to None.
+            horizons (int or list of int, optional): Horizons the models were trained for when using one model per horizon: an int for horizons 1 to `horizons` or a list of 1-indexed horizons. Leave None for recursive models; when None, any value from a previous fit is preserved. Defaults to None.
+            horizon_features (dict of int to list of str or list of str, optional): Horizon-specific dynamic exogenous columns the models were trained with, as a mapping of 1-indexed horizons to columns or a list of templates like ['feature_h{h}']. When None, any mapping from a previous fit is preserved. Defaults to None.
             as_numpy (bool, optional): Whether prediction passes a numpy array to the model instead of a dataframe. When None, any value from a previous fit is preserved (False for a fresh instance). Defaults to None.
             validate_data (bool): Run data quality validations before warming up. Warns about missing dates and raises on duplicate rows. Defaults to True.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. When None, keeps the ones from the last fit that are in `df`; pass `[]` to make every column a feature. Defaults to None.
@@ -677,12 +656,9 @@ class MLForecast:
         if non_feature_cols is None:
             non_feature_cols = self.ts._kept_non_feature_cols(df)
         resolved_horizon_features = None
-        if horizon_features is not None or horizon_feature_templates is not None:
-            effective_max_horizon = max_horizon
-            if effective_max_horizon is None and horizons is None:
-                # preserve model-shape metadata from a previous fit (e.g. an
-                # unpickled instance being re-warmed), same as TimeSeries.history_warmup
-                effective_max_horizon = self.ts.max_horizon
+        if horizon_features is not None:
+            # without horizons, preserve the model shape from a previous fit (e.g.
+            # an unpickled instance being re-warmed), same as TimeSeries.history_warmup
             resolved_horizon_features = self._resolve_horizon_features(
                 df=df,
                 id_col=id_col,
@@ -690,10 +666,8 @@ class MLForecast:
                 target_col=target_col,
                 static_features=static_features,
                 non_feature_cols=non_feature_cols,
-                max_horizon=effective_max_horizon,
-                horizons=horizons,
+                horizons=horizons if horizons is not None else self.ts.max_horizon,
                 horizon_features=horizon_features,
-                horizon_feature_templates=horizon_feature_templates,
                 weight_col=weight_col,
             )
         elif self.ts.horizon_features_:
@@ -732,7 +706,6 @@ class MLForecast:
             non_feature_cols=non_feature_cols,
             keep_last_n=keep_last_n,
             weight_col=weight_col,
-            max_horizon=max_horizon,
             horizons=horizons,
             as_numpy=as_numpy,
             horizon_features=resolved_horizon_features,
@@ -759,7 +732,7 @@ class MLForecast:
             X (pandas or polars DataFrame or numpy array, optional): Features (for recursive forecasting).
             y (numpy array, optional): Target (for recursive forecasting).
             models_fit_kwargs (dict, optional): Keyword arguments for each model's fit method.
-            generator_factory (callable, optional): Factory function that returns an iterator yielding (h, X_h, y_h) tuples per horizon.
+            generator_factory (callable, optional): Factory function that returns an iterator yielding (h, X_h, y_h) tuples per horizon, where h is the 1-indexed horizon that keys the model in `models_`.
 
         Returns:
             MLForecast: Forecast object with trained models.
@@ -814,7 +787,7 @@ class MLForecast:
 
         if generator_factory is not None:
             # Direct forecasting with generator factory
-            # Models are stored as dict keyed by horizon index (0-indexed)
+            # Models are stored as dict keyed by horizon (1-indexed)
             for name, model in self.models.items():
                 model_fit_kwargs = models_fit_kwargs.get(name, None)
                 self.models_[name] = {}
@@ -973,7 +946,9 @@ class MLForecast:
             )
 
             # Only allocate entries for trained horizons (sparse or dense).
-            trained_horizons = sorted({h for hm in self.models_.values() for h in hm})
+            trained_horizons = sorted(
+                {h - 1 for hm in self.models_.values() for h in hm}
+            )
             horizon_fitted_values = {}
             for h in trained_horizons:
                 y_h = y[:, h] if y.ndim == 2 else y
@@ -1076,7 +1051,8 @@ class MLForecast:
                     horizon_cache[h] = (X_h, valid)
 
             for name, horizon_models in self.models_.items():
-                for h, model in horizon_models.items():
+                for horizon, model in horizon_models.items():
+                    h = horizon - 1
                     X_h, valid = horizon_cache[h]
                     X_valid = ufp.filter_with_mask(X_h, valid)
                     X_pred = (
@@ -1265,16 +1241,15 @@ class MLForecast:
     def fit(
         self,
         df: DataFrame,
+        *,
         id_col: str = "unique_id",
         time_col: str = "ds",
         target_col: str = "y",
         static_features: Optional[List[str]] = None,
         dropna: bool = True,
         keep_last_n: Optional[int] = None,
-        max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
-        horizon_features: Optional[Dict[int, List[str]]] = None,
-        horizon_feature_templates: Optional[List[str]] = None,
+        horizons: Union[int, List[int], None] = None,
+        horizon_features: Union[Dict[int, List[str]], List[str], None] = None,
         prediction_intervals: Optional[PredictionIntervals] = None,
         fitted: bool = False,
         as_numpy: bool = False,
@@ -1282,7 +1257,6 @@ class MLForecast:
         models_fit_kwargs: Optional[dict[str, dict[str, Any]]] = None,
         validate_data: bool = True,
         cache_train_df: bool = True,
-        *,
         non_feature_cols: Optional[List[str]] = None,
     ) -> "MLForecast":
         """Apply the feature engineering and train the models.
@@ -1295,13 +1269,10 @@ class MLForecast:
             static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
-            max_horizon (int, optional): Train this many models, where each model will predict a specific horizon. Defaults to None.
-            horizons (list of int, optional): Train models only for specific horizons (1-indexed). For example, `horizons=[7, 14]` trains models only for steps 7 and 14. Mutually exclusive with max_horizon. Defaults to None.
-            horizon_features (dict of int to list of str, optional): Explicit mapping of 1-indexed horizons to dynamic exogenous columns.
-                Only supported when using `max_horizon` or `horizons`. Defaults to None.
-            horizon_feature_templates (list of str, optional): Template patterns for horizon-specific dynamic exogenous features.
-                Each template must include exactly one '{h}' placeholder (1-indexed), for example: ['feature_h{h}'].
-                Acts as shorthand for `horizon_features` and is only supported when using `max_horizon` or `horizons`. Defaults to None.
+            horizons (int or list of int, optional): Train one model per horizon instead of a recursive model. An int trains models for horizons 1 to `horizons`, a list trains models only for those horizons (1-indexed), e.g. `[7, 14]`. The models are stored in `models_` keyed by horizon. Defaults to None.
+            horizon_features (dict of int to list of str or list of str, optional): Horizon-specific dynamic exogenous features.
+                A dict explicitly maps 1-indexed horizons to columns. A list holds templates with exactly one '{h}' placeholder (1-indexed), e.g. ['feature_h{h}'].
+                Only supported when using `horizons`. Defaults to None.
             prediction_intervals (PredictionIntervals, optional): Configuration to calibrate prediction intervals (Conformal Prediction). Defaults to None.
             fitted (bool): Save in-sample predictions. Defaults to False.
             as_numpy (bool): Cast features to numpy array. Defaults to False.
@@ -1324,15 +1295,15 @@ class MLForecast:
         self.prediction_intervals = prediction_intervals
         self._calibration_ = None
         if prediction_intervals is not None:
-            internal_horizons, known_h = _validate_horizon_params(max_horizon, horizons)
+            internal_horizons, known_h = _validate_horizon_params(None, horizons)
             intervals = prediction_intervals.resolve(known_h)
             if internal_horizons is not None and not set(range(intervals.h)) <= set(
                 internal_horizons
             ):
                 fix = (
                     f"Pass `PredictionIntervals(h=...)` with h <= {known_h}."
-                    if horizons is None
-                    else "Use `max_horizon` instead of `horizons`, or "
+                    if internal_horizons == list(range(known_h))
+                    else "Pass an int as `horizons`, or "
                     "`PredictionIntervals(h=1)`."
                 )
                 raise ValueError(
@@ -1349,14 +1320,11 @@ class MLForecast:
                 non_feature_cols=non_feature_cols,
                 dropna=dropna,
                 keep_last_n=keep_last_n,
-                max_horizon=max_horizon,
                 horizons=horizons,
                 horizon_features=horizon_features,
-                horizon_feature_templates=horizon_feature_templates,
                 as_numpy=as_numpy,
             )
-        # When max_horizon or horizons is set, use generator factory approach
-        if max_horizon is not None or horizons is not None:
+        if horizons is not None:
             # Preprocess to get DataFrame with expanded targets
             prep = self.preprocess(
                 df=df,
@@ -1367,10 +1335,8 @@ class MLForecast:
                 non_feature_cols=non_feature_cols,
                 dropna=dropna,
                 keep_last_n=keep_last_n,
-                max_horizon=max_horizon,
                 horizons=horizons,
                 horizon_features=horizon_features,
-                horizon_feature_templates=horizon_feature_templates,
                 return_X_y=False,
                 as_numpy=as_numpy,
                 weight_col=weight_col,
@@ -1430,9 +1396,7 @@ class MLForecast:
                 non_feature_cols=non_feature_cols,
                 dropna=dropna,
                 keep_last_n=keep_last_n,
-                max_horizon=max_horizon,
                 horizon_features=horizon_features,
-                horizon_feature_templates=horizon_feature_templates,
                 return_X_y=not fitted,
                 as_numpy=as_numpy,
                 weight_col=weight_col,
@@ -1455,7 +1419,7 @@ class MLForecast:
                     id_col=id_col,
                     time_col=time_col,
                     target_col=target_col,
-                    max_horizon=max_horizon,
+                    max_horizon=None,
                     weight_col=self.ts.weight_col,
                 )
                 fitted_values = ufp.drop_index_if_pandas(fitted_values)
@@ -1493,9 +1457,9 @@ class MLForecast:
             - ``time_col``: timestamp of the predicted observation.
             - ``target_col``: actual observed value.
             - ``h``: number of steps ahead the prediction was made. For recursive models
-              this equals the ``h`` argument. For direct models (``max_horizon``) it
+              this equals the ``h`` argument. For direct models (``horizons``) it
               reflects the specific horizon step (1-indexed) at which each row was
-              predicted, ranging from 1 to ``max_horizon``.
+              predicted, one of the trained horizons.
             - One column per model with the fitted (in-sample) predictions.
             - If ``level`` is provided, additional columns with the lower and upper
               bounds of the prediction intervals for each model and confidence level.
@@ -1618,13 +1582,13 @@ class MLForecast:
         max_horizon = self.ts.max_horizon
         if first_model_is_multi and max_horizon is None:
             raise ValueError(
-                "Found one model per horizon but `max_horizon` is None. "
+                "Found one model per horizon but no `horizons`. "
                 "If you ran preprocess after fit please run fit again."
             )
         elif not first_model_is_multi and max_horizon is not None:
             raise ValueError(
-                "Found a single model for all horizons "
-                f"but `max_horizon` is {max_horizon}. "
+                "Found a single model for all horizons but the series were "
+                "preprocessed with `horizons`. "
                 "If you ran preprocess after fit please run fit again."
             )
 
@@ -1918,6 +1882,7 @@ class MLForecast:
         df: DFType,
         n_windows: int,
         h: int,
+        *,
         id_col: str = "unique_id",
         time_col: str = "ds",
         target_col: str = "y",
@@ -1926,10 +1891,8 @@ class MLForecast:
         dropna: bool = True,
         keep_last_n: Optional[int] = None,
         refit: Union[bool, int] = True,
-        max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
-        horizon_features: Optional[Dict[int, List[str]]] = None,
-        horizon_feature_templates: Optional[List[str]] = None,
+        horizons: Union[int, List[int], None] = None,
+        horizon_features: Union[Dict[int, List[str]], List[str], None] = None,
         before_predict_callback: Optional[Callable] = None,
         after_predict_callback: Optional[Callable] = None,
         prediction_intervals: Optional[PredictionIntervals] = None,
@@ -1939,7 +1902,6 @@ class MLForecast:
         as_numpy: bool = False,
         weight_col: Optional[str] = None,
         validate_data: bool = True,
-        *,
         non_feature_cols: Optional[List[str]] = None,
     ) -> DFType:
         """Perform time series cross validation.
@@ -1957,13 +1919,10 @@ class MLForecast:
             static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
-            max_horizon (int, optional): Train this many models, where each model will predict a specific horizon. Defaults to None.
-            horizons (list of int, optional): Train models only for specific horizons (1-indexed). Mutually exclusive with max_horizon. Defaults to None.
-            horizon_features (dict of int to list of str, optional): Explicit mapping of 1-indexed horizons to dynamic exogenous columns.
-                Only supported when using `max_horizon` or `horizons`. Defaults to None.
-            horizon_feature_templates (list of str, optional): Template patterns for horizon-specific dynamic exogenous features.
-                Each template must include exactly one '{h}' placeholder (1-indexed), for example: ['feature_h{h}'].
-                Acts as shorthand for `horizon_features` and is only supported when using `max_horizon` or `horizons`. Defaults to None.
+            horizons (int or list of int, optional): Train one model per horizon instead of a recursive model. An int trains models for horizons 1 to `horizons`, a list trains models only for those horizons (1-indexed), e.g. `[7, 14]`. Defaults to None.
+            horizon_features (dict of int to list of str or list of str, optional): Horizon-specific dynamic exogenous features.
+                A dict explicitly maps 1-indexed horizons to columns. A list holds templates with exactly one '{h}' placeholder (1-indexed), e.g. ['feature_h{h}'].
+                Only supported when using `horizons`. Defaults to None.
             refit (bool or int): Retrain model for each cross validation window. If False, the models are trained at the beginning and then used to predict each window. If positive int, the models are retrained every `refit` windows. The windows that aren't retrained use the prediction intervals of the last fit. Defaults to True.
             before_predict_callback (callable, optional): Function to call on the features before computing the predictions. This function will take the input dataframe that will be passed to the model for predicting and should return a dataframe with the same structure. The series identifier is on the index. Defaults to None.
             after_predict_callback (callable, optional): Function to call on the predictions before updating the targets. This function will take a pandas Series with the predictions and should return another one with the same structure. The series identifier is on the index. Defaults to None.
@@ -2019,10 +1978,8 @@ class MLForecast:
                             non_feature_cols=non_feature_cols,
                             dropna=dropna,
                             keep_last_n=keep_last_n,
-                            max_horizon=max_horizon,
                             horizons=horizons,
                             horizon_features=horizon_features,
-                            horizon_feature_templates=horizon_feature_templates,
                             prediction_intervals=prediction_intervals,
                             fitted=fitted,
                             as_numpy=as_numpy,
@@ -2056,10 +2013,8 @@ class MLForecast:
                             non_feature_cols=non_feature_cols,
                             dropna=dropna,
                             keep_last_n=keep_last_n,
-                            max_horizon=max_horizon,
                             horizons=horizons,
                             horizon_features=horizon_features,
-                            horizon_feature_templates=horizon_feature_templates,
                             return_X_y=False,
                             weight_col=weight_col,
                             validate_data=False,

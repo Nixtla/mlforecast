@@ -466,7 +466,7 @@ class AutoMLForecast:
         optimize_kwargs: Optional[Dict[str, Any]] = None,
         fitted: bool = False,
         prediction_intervals: Optional[PredictionIntervals] = None,
-        weight_col: Optional[np.ndarray] = None,
+        weight_col: Optional[str] = None,
     ) -> "AutoMLForecast":
         """Carry out the optimization process.
         Each model is optimized independently and the best one is trained on all data
@@ -665,9 +665,9 @@ class AutoMLForecast:
             - ``time_col``: timestamp of the predicted observation.
             - ``target_col``: actual observed value.
             - ``h``: number of steps ahead the prediction was made. For recursive models
-              this equals the ``h`` argument. For direct models (``max_horizon``) it
+              this equals the ``h`` argument. For direct models (``horizons``) it
               reflects the specific horizon step (1-indexed) at which each row was
-              predicted, ranging from 1 to ``max_horizon``.
+              predicted, one of the trained horizons.
             - One column per model with the fitted (in-sample) predictions.
             - If ``level`` is provided, additional columns with the lower and upper
               bounds of the prediction intervals for each model and confidence level.

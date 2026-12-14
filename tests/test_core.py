@@ -140,7 +140,7 @@ def test_clone_warm_keeps_max_horizon_without_horizons():
     for h in range(2):
         rows = prep[f"y{h}"].notna()
         X, y = prep.loc[rows, ts.features_order_], prep.loc[rows, f"y{h}"]
-        models["m"][h] = LinearRegression().fit(X, y)
+        models["m"][h + 1] = LinearRegression().fit(X, y)
     expected = ts.predict(models, horizon=2)
     ts.__dict__.pop("_horizons")
     warm = ts._clone_warm(series)
@@ -2255,8 +2255,8 @@ def test_lag_predict(series):
             mod1 = Lag1PlusOneModel()
             mod2 = Lag1PlusOneModel()
         else:
-            mod1 = [Lag1PlusOneModel() for _ in range(max_horizon)]
-            mod2 = [Lag1PlusOneModel() for _ in range(max_horizon)]
+            mod1 = {h: Lag1PlusOneModel() for h in range(1, max_horizon + 1)}
+            mod2 = {h: Lag1PlusOneModel() for h in range(1, max_horizon + 1)}
         ts.fit_transform(
             train,
             "unique_id",
