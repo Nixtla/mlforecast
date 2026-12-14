@@ -36,7 +36,7 @@ Name | Type | Description | Default
 #### `DistributedMLForecast.fit`
 
 ```python
-fit(df, *, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, weight_col=None)
+fit(df, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, weight_col=None)
 ```
 
 Apply the feature engineering and train the models.
@@ -148,7 +148,7 @@ Type | Description
 #### `DistributedMLForecast.preprocess`
 
 ```python
-preprocess(df, *, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, weight_col=None)
+preprocess(df, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, weight_col=None)
 ```
 
 Add the features to `data`.
@@ -175,7 +175,7 @@ Type | Description
 #### `DistributedMLForecast.cross_validation`
 
 ```python
-cross_validation(df, n_windows, h, *, id_col='unique_id', time_col='ds', target_col='y', step_size=None, static_features=None, dropna=True, keep_last_n=None, refit=True, before_predict_callback=None, after_predict_callback=None, input_size=None, weight_col=None)
+cross_validation(df, n_windows, h, id_col='unique_id', time_col='ds', target_col='y', step_size=None, static_features=None, dropna=True, keep_last_n=None, refit=True, before_predict_callback=None, after_predict_callback=None, input_size=None, weight_col=None)
 ```
 
 Perform time series cross validation.
