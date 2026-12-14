@@ -2620,7 +2620,7 @@ dev = [
     { name = "pytest-rerunfailures" },
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
-    { name = "ruff" },
+    { name = "ruff", specifier = "==0.15.18" },
     { name = "setuptools", specifier = ">=84.1.0" },
     { name = "statsmodels" },
     { name = "xgboost" },
