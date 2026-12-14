@@ -78,9 +78,7 @@ def _check_alignment(
         ],
     )
     assert set(predictions["unique_id"].astype(str)) == set(ids or ["A", "B", "C"])
-    assert len(predictions) == (2 if mode == "sparse" else 3) * (
-        len(ids) if ids else 3
-    )
+    assert len(predictions) == (2 if mode == "sparse" else 3) * (len(ids) if ids else 3)
 
 
 @pytest.mark.parametrize("mode", ["recursive", "direct", "sparse"])

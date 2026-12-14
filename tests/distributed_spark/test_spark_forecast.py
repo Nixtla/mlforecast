@@ -2,7 +2,6 @@ import warnings
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from mlforecast.distributed import DistributedMLForecast
 from mlforecast.distributed.models.spark.xgb import SparkXGBForecast
@@ -77,8 +76,12 @@ def test_spark_distributed_forecast_with_x_df(spark_session):
 
 def test_spark_distributed_forecast_weight_col(spark_session):
     """fit() with weight_col must produce different predictions from unweighted fit."""
-    base_series = generate_daily_series(5, equal_ends=True, min_length=50, max_length=50)
-    weights = np.tile([1.0, 1.0, 1.0, 1.0, 100.0], len(base_series) // 5 + 1)[: len(base_series)]
+    base_series = generate_daily_series(
+        5, equal_ends=True, min_length=50, max_length=50
+    )
+    weights = np.tile([1.0, 1.0, 1.0, 1.0, 100.0], len(base_series) // 5 + 1)[
+        : len(base_series)
+    ]
 
     def _fit_predict(weighted: bool) -> pd.DataFrame:
         data = base_series.copy()
@@ -98,4 +101,6 @@ def test_spark_distributed_forecast_weight_col(spark_session):
     preds_unweighted = _fit_predict(weighted=False)
     preds_weighted = _fit_predict(weighted=True)
 
-    assert not preds_unweighted["SparkXGBForecast"].equals(preds_weighted["SparkXGBForecast"])
+    assert not preds_unweighted["SparkXGBForecast"].equals(
+        preds_weighted["SparkXGBForecast"]
+    )

@@ -85,9 +85,7 @@ def _build_fcst():
                 RollingMean(2, bucket_by=["brand"]),
                 RollingMean(2, min_samples=1, bucket_by=["unique_id", "promo"]),
                 RollingMean(2, min_samples=1, bucket_by=["promo"]),
-                RollingMean(
-                    2, min_samples=1, bucket_by=["brand", "promo"]
-                ),
+                RollingMean(2, min_samples=1, bucket_by=["brand", "promo"]),
                 RollingStd(3, min_samples=2, global_=True),
                 RollingMin(3, global_=True),
                 RollingMax(3, global_=True),
@@ -180,9 +178,7 @@ def test_snapshot_restore_after_dynamic_new_bucket():
         freq=1,
         lags=[1],
         lag_transforms={
-            1: [
-                RollingMean(2, min_samples=1, bucket_by=["brand", "promo"])
-            ]
+            1: [RollingMean(2, min_samples=1, bucket_by=["brand", "promo"])]
         },
     )
     fcst.fit(

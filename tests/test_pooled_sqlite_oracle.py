@@ -156,11 +156,7 @@ def _build_sql(
     # single CTE list with an optional collapsed stage, so the ordinal and
     # window definitions are shared verbatim between the two variants
     ctes = [
-        "base AS ("
-        "  SELECT *,"
-        "    DENSE_RANK() OVER (ORDER BY ds) - 1 AS ord"
-        "  FROM obs"
-        ")"
+        "base AS (  SELECT *,    DENSE_RANK() OVER (ORDER BY ds) - 1 AS ord  FROM obs)"
     ]
     source = "base"
     scope_cols = scope_cols or []
@@ -739,9 +735,7 @@ _PARTITION_TRANSFORMS = _TRANSFORMS
     ids=[t[1] for t in _PARTITION_TRANSFORMS],
 )
 @pytest.mark.parametrize("lag", [1, 2, 3])
-@pytest.mark.parametrize(
-    "mode", ["dynamic_key", "static_dynamic_key", "id_key"]
-)
+@pytest.mark.parametrize("mode", ["dynamic_key", "static_dynamic_key", "id_key"])
 def test_sqlite_oracle_bucket_by(transform_factory, transform_name, lag, mode):
     pc = ["promo"]
     if mode == "dynamic_key":
@@ -909,9 +903,7 @@ def _id_key_null_df():
     ids=[t[1] for t in _PARTITION_TRANSFORMS],
 )
 @pytest.mark.parametrize("lag", [1, 2, 3])
-@pytest.mark.parametrize(
-    "mode", ["dynamic_key", "static_dynamic_key", "id_key"]
-)
+@pytest.mark.parametrize("mode", ["dynamic_key", "static_dynamic_key", "id_key"])
 def test_sqlite_oracle_partition_null_key(transform_factory, transform_name, lag, mode):
     pc = ["promo"]
     if mode == "dynamic_key":
@@ -944,9 +936,7 @@ def test_sqlite_oracle_partition_null_key(transform_factory, transform_name, lag
 _DISCOUNT_PATTERN = [0.1, 0.1, 0.25, 0.5, 0.1, 0.25, 0.1, 0.5]  # 8 per series
 
 
-@pytest.mark.parametrize(
-    "mode", ["dynamic_key", "static_dynamic_key", "id_key"]
-)
+@pytest.mark.parametrize("mode", ["dynamic_key", "static_dynamic_key", "id_key"])
 def test_sqlite_oracle_partition_fractional_float(mode):
     pc = ["discount"]
     if mode == "dynamic_key":
@@ -1182,9 +1172,7 @@ def test_sqlite_oracle_time_agg_partition(time_agg, mode):
     pc = ["promo"]
     if mode == "dynamic_key":
         df = _dynamic_key_df()
-        transform = RollingMean(
-            _WINDOW_SIZE, bucket_by=pc, time_agg=time_agg
-        )
+        transform = RollingMean(_WINDOW_SIZE, bucket_by=pc, time_agg=time_agg)
     else:
         df = _static_dynamic_key_df()
         group_cols = ["brand"]
