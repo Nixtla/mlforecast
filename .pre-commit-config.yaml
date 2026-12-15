@@ -6,12 +6,14 @@ repos:
       - id: ruff-check
         name: ruff check
         entry: uv run --frozen ruff check --force-exclude --fix
+        require_serial: true
         language: system
         types_or: [python, pyi]
         files: ^(mlforecast|tests)/
       - id: ruff-format
         name: ruff format
         entry: uv run --frozen ruff format --force-exclude
+        require_serial: true
         language: system
         types_or: [python, pyi]
         files: ^(mlforecast|tests)/
