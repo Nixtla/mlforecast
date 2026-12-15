@@ -8,38 +8,49 @@ from utilsforecast.losses import smape
 
 from mlforecast import MLForecast
 from mlforecast.lag_transforms import ExpandingMean, RollingMean
-from mlforecast.optimization import _get_categorical_static_features, mlforecast_objective
+from mlforecast.optimization import (
+    _get_categorical_static_features,
+    mlforecast_objective,
+)
 from mlforecast.target_transforms import Differences, LocalBoxCox, LocalStandardScaler
 from mlforecast.utils import generate_daily_series
 
 
 def test_get_categorical_static_features_pandas():
-    df = pd.DataFrame({
-        "cat_col": pd.Categorical(["x", "y"]),
-        "str_col": ["foo", "bar"],
-        "num_col": [1.0, 2.0],
-    })
+    df = pd.DataFrame(
+        {
+            "cat_col": pd.Categorical(["x", "y"]),
+            "str_col": ["foo", "bar"],
+            "num_col": [1.0, 2.0],
+        }
+    )
     result = _get_categorical_static_features(df, ["cat_col", "str_col", "num_col"])
     assert set(result) == {"cat_col", "str_col"}
 
 
 def test_get_categorical_static_features_polars():
     pl = pytest.importorskip("polars")
-    df = pl.DataFrame({
-        "cat_col": pl.Series(["x", "y"], dtype=pl.Categorical),
-        "str_col": pl.Series(["foo", "bar"], dtype=pl.String),
-        "enum_col": pl.Series(["a", "b"]).cast(pl.Enum(["a", "b"])),
-        "num_col": pl.Series([1.0, 2.0]),
-    })
-    result = _get_categorical_static_features(df, ["cat_col", "str_col", "enum_col", "num_col"])
+    df = pl.DataFrame(
+        {
+            "cat_col": pl.Series(["x", "y"], dtype=pl.Categorical),
+            "str_col": pl.Series(["foo", "bar"], dtype=pl.String),
+            "enum_col": pl.Series(["a", "b"]).cast(pl.Enum(["a", "b"])),
+            "num_col": pl.Series([1.0, 2.0]),
+        }
+    )
+    result = _get_categorical_static_features(
+        df, ["cat_col", "str_col", "enum_col", "num_col"]
+    )
     assert set(result) == {"cat_col", "str_col", "enum_col"}
 
 
 def test_get_categorical_static_features_warns_on_missing():
-    df = pd.DataFrame({
-        "cat_col": pd.Categorical(["x", "y"]),
-        "num_col": [1.0, 2.0],
-    })
+    df = pd.DataFrame(
+        {
+            "cat_col": pd.Categorical(["x", "y"]),
+            "num_col": [1.0, 2.0],
+        }
+    )
     with pytest.warns(UserWarning, match="Ignoring unrecognized static features"):
         result = _get_categorical_static_features(
             df, ["cat_col", "missing_col", "num_col"]
@@ -102,7 +113,10 @@ def test_mlforecast_objective_passes_only_categorical_static_features_to_catboos
 
     assert isinstance(score, float)
     assert DummyCatBoostRegressor.fit_cat_features
-    assert all(features == ["store_type"] for features in DummyCatBoostRegressor.fit_cat_features)
+    assert all(
+        features == ["store_type"]
+        for features in DummyCatBoostRegressor.fit_cat_features
+    )
 
 
 def test_mlforecast_objective_respects_explicit_cat_features(monkeypatch):
@@ -187,6 +201,7 @@ def test_mlforecast_objective_saves_cat_features_in_user_attrs(monkeypatch):
 def weekly_data():
     group = "Weekly"
     import asyncio
+
     asyncio.run(M4.async_download("data", group=group))
     df, *_ = M4.load(directory="data", group=group)
     df["ds"] = df["ds"].astype("int")
@@ -220,7 +235,9 @@ def config_fn(trial):
             8: [ExpandingMean(), RollingMean(window_size=4)],
         },
     ]
-    lag_tfms_idx = trial.suggest_categorical("lag_tfms_idx", range(len(candidate_lag_tfms)))
+    lag_tfms_idx = trial.suggest_categorical(
+        "lag_tfms_idx", range(len(candidate_lag_tfms))
+    )
     candidate_targ_tfms = [
         [Differences([1])],
         [LocalBoxCox()],
@@ -229,7 +246,9 @@ def config_fn(trial):
         [LocalBoxCox(), LocalStandardScaler()],
         [LocalBoxCox(), Differences([1]), LocalStandardScaler()],
     ]
-    targ_tfms_idx = trial.suggest_categorical("targ_tfms_idx", range(len(candidate_targ_tfms)))
+    targ_tfms_idx = trial.suggest_categorical(
+        "targ_tfms_idx", range(len(candidate_targ_tfms))
+    )
     return {
         "model_params": {
             "learning_rate": 0.05,

@@ -116,9 +116,11 @@ def _add_conformal_distribution_intervals(
             sym_scores = np.vstack([-scores_pooled, scores_pooled])
             global_q = np.quantile(sym_scores, cuts, axis=0)  # (n_cuts, horizon)
             mean_2d = mean_flat.reshape(n_target, horizon)
-            quantiles = (global_q[:, np.newaxis, :] + mean_2d[np.newaxis, :, :]).reshape(
-                len(cuts), -1
-            ).T  # (n_target * horizon, n_cuts)
+            quantiles = (
+                (global_q[:, np.newaxis, :] + mean_2d[np.newaxis, :, :])
+                .reshape(len(cuts), -1)
+                .T
+            )  # (n_target * horizon, n_cuts)
         else:
             mean = mean_flat.reshape(1, n_series, -1)
             paths = np.vstack([mean - scores, mean + scores])
@@ -161,7 +163,9 @@ def _add_conformal_error_intervals(
             # Compute a single quantile per horizon step, then tile to all target series.
             scores_pooled = scores.reshape(cs_n_windows * n_series, horizon)
             quantiles = np.quantile(scores_pooled, cuts, axis=0)  # (n_levels, horizon)
-            quantiles = np.tile(quantiles, (1, n_target))  # (n_levels, n_target * horizon)
+            quantiles = np.tile(
+                quantiles, (1, n_target)
+            )  # (n_levels, n_target * horizon)
         else:
             quantiles = np.quantile(scores, cuts, axis=0)
             quantiles = quantiles.reshape(len(cuts), -1)
@@ -171,4 +175,3 @@ def _add_conformal_error_intervals(
         columns = lo_cols + hi_cols
         fcst_df = ufp.assign_columns(fcst_df, columns, quantiles)
     return fcst_df
-

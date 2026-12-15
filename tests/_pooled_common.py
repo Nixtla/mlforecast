@@ -71,7 +71,9 @@ CONFIGS = [
         ],
         False,
     ),
-    Config("static_key_rolling_mean", lambda: [RollingMean(7, bucket_by=["brand"])], False),
+    Config(
+        "static_key_rolling_mean", lambda: [RollingMean(7, bucket_by=["brand"])], False
+    ),
     Config("global_expanding_mean", lambda: [ExpandingMean(global_=True)], False),
     Config(
         "global_ewm",
@@ -122,10 +124,16 @@ CONFIGS = [
     ),
     Config(
         "partition_rolling_quantile",
-        lambda: [RollingQuantile(p=0.5, window_size=7, bucket_by=["unique_id", "promo"])],
+        lambda: [
+            RollingQuantile(p=0.5, window_size=7, bucket_by=["unique_id", "promo"])
+        ],
         True,
     ),
-    Config("lookup_lag_partition", lambda: [LookupLag(bucket_by=["unique_id", "promo"])], True),
+    Config(
+        "lookup_lag_partition",
+        lambda: [LookupLag(bucket_by=["unique_id", "promo"])],
+        True,
+    ),
     Config(
         "partition_high_cardinality",
         lambda: [RollingMean(7, bucket_by=["unique_id", "sku"])],
