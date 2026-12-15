@@ -467,6 +467,41 @@ def test_existing_features():
     np.testing.assert_array_equal(transformed["lag2"].values, [np.nan, np.nan, 10.0])
 
 
+def _col_values(s):
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        return s.cat.codes.to_numpy()
+    return s.to_numpy()
+
+
+@pytest.mark.parametrize("dropna", [True, False])
+def test_return_X_y_matches_frame(series, dropna):
+    df = series.sample(frac=1.0, random_state=0)
+    df.index = df.index * 3 + 7
+    df["weight"] = np.arange(df.shape[0], dtype=np.float64)
+    df.columns.name = "cols"
+    ts = TimeSeries(
+        freq="D",
+        lags=[1, 7],
+        lag_transforms={1: [RollingMean(window_size=7)]},
+        date_features=["dayofweek", "month"],
+    )
+    kwargs = dict(
+        id_col="unique_id",
+        time_col="ds",
+        target_col="y",
+        static_features=["static_0", "static_1"],
+        dropna=dropna,
+        weight_col="weight",
+    )
+    expected = ts.fit_transform(df, **kwargs)
+    X, y = ts.fit_transform(df, return_X_y=True, **kwargs)
+    x_cols = ["weight", *ts.features_order_]
+    pd.testing.assert_frame_equal(X, expected[x_cols], check_exact=True)
+    np.testing.assert_array_equal(y, expected["y"].to_numpy())
+    for col in X.columns.intersection(df.columns):
+        assert not np.shares_memory(_col_values(X[col]), _col_values(df[col]))
+
+
 # non-standard df
 def test_non_standard_df(flow_config2, series):
     ts = TimeSeries(**flow_config2)
