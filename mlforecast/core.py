@@ -1455,7 +1455,8 @@ class TimeSeries:
                 data[col] = values.copy() if row_mask is None else values[row_mask]
         index = df.index if row_mask is None else df.index[row_mask]
         # columns keeps repeated names, which the dict alone would collapse
-        return pd.DataFrame(data, index=index, columns=x_cols, copy=False)
+        columns = pd.Index(x_cols, name=df.columns.name)
+        return pd.DataFrame(data, index=index, columns=columns, copy=False)
 
     def _transform_per_horizon(
         self,
