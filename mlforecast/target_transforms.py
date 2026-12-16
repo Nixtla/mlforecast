@@ -14,6 +14,7 @@ __all__ = [
 
 import abc
 import copy
+import functools
 from typing import Callable, Iterable, List, Optional, Sequence, TypeVar
 
 import coreforecast.scalers as core_scalers
@@ -466,28 +467,70 @@ class _BaseLocalScaler(_BaseGroupedArrayTargetTransform):
         return out
 
 
-class LocalStandardScaler(_BaseLocalScaler):
-    """Standardizes each serie by subtracting its mean and dividing by its standard deviation."""
+class _SkipnaLocalScaler(_BaseLocalScaler):
+    scaler_factory: "functools.partial[core_scalers._BaseLocalScaler]"
+    skipna: Optional[bool] = None
 
-    scaler_factory = core_scalers.LocalStandardScaler
+    def _resolve_skipna(self, allow_null_target: bool) -> None:
+        skipna = allow_null_target if self.skipna is None else self.skipna
+        self.scaler_factory = functools.partial(self.scaler_factory, skipna=skipna)
+
+    @property
+    def _nan_safe(self) -> bool:
+        return self.scaler_factory.keywords["skipna"]
+
+    def _clone(self) -> "_SkipnaLocalScaler":
+        out = _bare_instance(self)
+        out.scaler_factory = self.scaler_factory
+        out.skipna = self.skipna
+        return out
 
 
-class LocalMinMaxScaler(_BaseLocalScaler):
-    """Scales each serie to be in the [0, 1] interval."""
+class LocalStandardScaler(_SkipnaLocalScaler):
+    """Standardizes each serie by subtracting its mean and dividing by its standard deviation.
 
-    scaler_factory = core_scalers.LocalMinMaxScaler
+    Args:
+        skipna (bool, optional): Compute the statistics over the observed values only,
+            leaving NaN in place. Defaults to None, which follows ``allow_null_target``.
+    """
+
+    def __init__(self, skipna: Optional[bool] = None):
+        self.skipna = skipna
+        self.scaler_factory = functools.partial(
+            core_scalers.LocalStandardScaler, skipna=bool(skipna)
+        )
 
 
-class LocalRobustScaler(_BaseLocalScaler):
+class LocalMinMaxScaler(_SkipnaLocalScaler):
+    """Scales each serie to be in the [0, 1] interval.
+
+    Args:
+        skipna (bool, optional): Compute the statistics over the observed values only,
+            leaving NaN in place. Defaults to None, which follows ``allow_null_target``.
+    """
+
+    def __init__(self, skipna: Optional[bool] = None):
+        self.skipna = skipna
+        self.scaler_factory = functools.partial(
+            core_scalers.LocalMinMaxScaler, skipna=bool(skipna)
+        )
+
+
+class LocalRobustScaler(_SkipnaLocalScaler):
     """Scaler robust to outliers.
 
     Args:
         scale (str): Statistic to use for scaling. Can be either 'iqr' (Inter Quartile Range) or 'mad' (Median Absolute Deviation).
             Defaults to 'iqr'.
+        skipna (bool, optional): Compute the statistics over the observed values only,
+            leaving NaN in place. Defaults to None, which follows ``allow_null_target``.
     """
 
-    def __init__(self, scale: str):
-        self.scaler_factory = lambda: core_scalers.LocalRobustScaler(scale)
+    def __init__(self, scale: str, skipna: Optional[bool] = None):
+        self.skipna = skipna
+        self.scaler_factory = functools.partial(
+            core_scalers.LocalRobustScaler, scale, skipna=bool(skipna)
+        )
 
 
 class LocalBoxCox(_BaseLocalScaler):

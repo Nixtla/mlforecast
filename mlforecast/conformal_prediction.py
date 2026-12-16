@@ -20,6 +20,32 @@ from utilsforecast.compat import DFType
 from ._warnings import _warn
 
 
+def _check_calibration_targets(
+    df: DFType,
+    id_col: str,
+    time_col: str,
+    target_col: str,
+    n_windows: int,
+    h: int,
+    step_size: int,
+    source: str = "prediction interval",
+) -> None:
+    """Raise if the targets that conformal calibration scores against have nulls."""
+    df = (
+        nw.from_native(df, eager_only=True)
+        .select(id_col, time_col, nw.col(target_col).cast(nw.Float64))
+        .to_native()
+    )
+    _, _, data, indptr, _ = ufp.process_df(df, id_col, time_col, target_col)
+    n_tail = (n_windows - 1) * step_size + h
+    steps_to_end = np.repeat(indptr[1:], np.diff(indptr)) - np.arange(indptr[-1])
+    if np.isnan(data[steps_to_end <= n_tail, 0]).any():
+        raise ValueError(
+            f"The {source} calibration needs the last {n_tail} values of each "
+            "serie to be observed, but some are null. Reduce `n_windows` or `h`."
+        )
+
+
 def _check_min(obj: Any, field: str, minimum: int) -> None:
     value = getattr(obj, field)
     if value is not None and value < minimum:
@@ -141,18 +167,24 @@ def _raw_series_scales(
     y = data[:, 0]
     dy = core_scalers.Difference(1).fit_transform(CoreGroupedArray(y, indptr))
     dy_ga = CoreGroupedArray(dy, indptr)
-    n_dy = np.diff(indptr) - 1
-    single = np.abs(y[indptr[:-1]])
+    # null targets null the differences next to them, which are skipped
+    starts = indptr[:-1]
+    n_dy = np.add.reduceat(~np.isnan(dy), starts)
+    observed_y = ~np.isnan(y)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        single = np.add.reduceat(np.where(observed_y, np.abs(y), 0.0), starts) / (
+            np.add.reduceat(observed_y, starts)
+        )
     raw = {}
     if "mad" in methods:
-        mad = core_scalers.LocalRobustScaler("mad").fit(dy_ga).stats_[:, 1]
-        raw["mad"] = np.where(n_dy == 0, single, mad)
+        mad = core_scalers.LocalRobustScaler("mad", skipna=True).fit(dy_ga)
+        raw["mad"] = np.where(n_dy == 0, single, mad.stats_[:, 1])
     if "std" in methods:
         # coreforecast's std has ddof=0
-        std = core_scalers.LocalStandardScaler().fit(dy_ga).stats_[:, 1]
+        std = core_scalers.LocalStandardScaler(skipna=True).fit(dy_ga).stats_[:, 1]
         with np.errstate(divide="ignore", invalid="ignore"):
             std = std * np.sqrt(n_dy / (n_dy - 1))
-        first_dy = np.abs(dy[np.minimum(indptr[:-1] + 1, y.size - 1)])
+        first_dy = np.fmax.reduceat(np.abs(dy), starts)
         raw["std"] = np.select([n_dy == 0, n_dy == 1], [single, first_dy], std)
     uid_list = uids.to_list()
     return {m: dict(zip(uid_list, v.tolist())) for m, v in raw.items()}

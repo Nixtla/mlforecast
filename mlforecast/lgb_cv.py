@@ -203,6 +203,7 @@ class LightGBMCV:
         categorical_feature: Optional[List[str]] = None,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ):
         """Initialize internal data structures to iteratively train the boosters. Use this before calling partial_fit.
 
@@ -230,6 +231,7 @@ class LightGBMCV:
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
+            allow_null_target (bool): Allow nulls in the target column. See `MLForecast.preprocess` for details. Defaults to False.
 
         Returns:
             (LightGBMCV): CV object with internal data structures for partial_fit.
@@ -295,6 +297,7 @@ class LightGBMCV:
                 keep_last_n=keep_last_n,
                 weight_col=weight_col,
                 non_feature_cols=non_feature_cols,
+                allow_null_target=allow_null_target,
             )
             assert isinstance(prep, pd.DataFrame)
             _set_num_threads(ts, self.bst_threads)
@@ -317,6 +320,27 @@ class LightGBMCV:
             self.items.append((ts, bst, valid))
         return self
 
+    def _eval_metric(self, preds: pd.DataFrame, weight_col: Optional[str]) -> float:
+        valid_target = preds[self.target_col].notna()
+        if not valid_target.all():
+            preds = preds[valid_target]
+            if preds.empty:
+                raise ValueError(
+                    "A cross validation window has no observed target values, so "
+                    f"the {self.metric_name} metric can't be computed. Reduce "
+                    "`n_windows`/`h` or use a history whose tail is observed."
+                )
+        extra = {}
+        if weight_col is not None:
+            extra["weight_series"] = preds[weight_col]
+        return self.metric_fn(
+            preds[self.target_col],
+            preds["Booster"],
+            preds[self.id_col],
+            preds[self.time_col],
+            **extra,
+        )
+
     def _single_threaded_partial_fit(
         self,
         metric_values,
@@ -335,21 +359,7 @@ class LightGBMCV:
                 before_predict_callback=before_predict_callback,
                 after_predict_callback=after_predict_callback,
             )
-            if weight_col is not None:
-                metric_values[j] = self.metric_fn(
-                    preds[self.target_col],
-                    preds["Booster"],
-                    preds[self.id_col],
-                    preds[self.time_col],
-                    weight_series=preds[weight_col],
-                )
-            else:
-                metric_values[j] = self.metric_fn(
-                    preds[self.target_col],
-                    preds["Booster"],
-                    preds[self.id_col],
-                    preds[self.time_col],
-                )
+            metric_values[j] = self._eval_metric(preds, weight_col)
 
     def _multithreaded_partial_fit(
         self,
@@ -374,27 +384,7 @@ class LightGBMCV:
                 )
                 futures.append(future)
             cv_preds = [f.result() for f in futures]
-        if weight_col:
-            metric_values[:] = [
-                self.metric_fn(
-                    preds[self.target_col],
-                    preds["Booster"],
-                    preds[self.id_col],
-                    preds[self.time_col],
-                    weight_series=preds[weight_col],
-                )
-                for preds in cv_preds
-            ]
-        else:
-            metric_values[:] = [
-                self.metric_fn(
-                    preds[self.target_col],
-                    preds["Booster"],
-                    preds[self.id_col],
-                    preds[self.time_col],
-                )
-                for preds in cv_preds
-            ]
+        metric_values[:] = [self._eval_metric(preds, weight_col) for preds in cv_preds]
 
     def partial_fit(
         self,
@@ -478,6 +468,7 @@ class LightGBMCV:
         categorical_feature: Optional[List[str]] = None,
         *,
         non_feature_cols: Optional[List[str]] = None,
+        allow_null_target: bool = False,
     ) -> List[CVResult]:
         """Train boosters simultaneously and assess their performance on the complete forecasting window.
 
@@ -517,6 +508,7 @@ class LightGBMCV:
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
             non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
+            allow_null_target (bool): Allow nulls in the target column. See `MLForecast.preprocess` for details. Defaults to False.
 
         Returns:
             (list of tuple): List of (boosting rounds, metric value) tuples.
@@ -539,6 +531,7 @@ class LightGBMCV:
             weight_col=weight_col,
             categorical_feature=categorical_feature,
             non_feature_cols=non_feature_cols,
+            allow_null_target=allow_null_target,
         )
         hist = []
         for i in range(0, num_iterations, eval_every):
@@ -588,6 +581,7 @@ class LightGBMCV:
             keep_last_n=keep_last_n,
             weight_col=weight_col,
             non_feature_cols=non_feature_cols,
+            allow_null_target=allow_null_target,
         )
         return hist
 
