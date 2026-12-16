@@ -268,7 +268,7 @@ Name | Type | Description | Default
 `study_kwargs` | <code>[dict](#dict)</code> | Keyword arguments to be passed to the optuna.Study constructor. Defaults to None. | <code>None</code>
 `optimize_kwargs` | <code>[dict](#dict)</code> | Keyword arguments to be passed to the optuna.Study.optimize method. Defaults to None. | <code>None</code>
 `fitted` | <code>[bool](#bool)</code> | Whether to compute the fitted values when retraining the best model. Defaults to False. | <code>False</code>
-`prediction_intervals` | <code>[Optional](#typing.Optional)[[PredictionIntervals](#mlforecast.utils.PredictionIntervals)]</code> | Configuration to calibrate prediction intervals when retraining the best model. | <code>None</code>
+`prediction_intervals` | <code>[Optional](#typing.Optional)[[PredictionIntervals](#mlforecast.utils.PredictionIntervals)]</code> | Configuration to calibrate prediction intervals when retraining the best model. Its `h` defaults to `h`. | <code>None</code>
 
 **Returns:**
 
