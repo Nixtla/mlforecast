@@ -15,19 +15,20 @@ from mlforecast.utils import (
     ScaleAlignment,
 )
 
-warnings.simplefilter('ignore', UserWarning)
+warnings.simplefilter("ignore", UserWarning)
 
 
 # ---------------------------------------------------------------------------
 # Local fixtures (M4-data dependent)
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture
 def fcst():
     return MLForecast(
         models=lgb.LGBMRegressor(random_state=0, verbosity=-1),
         freq=1,
-        lags=[24 * (i+1) for i in range(7)],
+        lags=[24 * (i + 1) for i in range(7)],
         lag_transforms={
             48: [ExponentiallyWeightedMean(alpha=0.3)],
         },
@@ -55,7 +56,7 @@ def fcst_with_intervals(setup_forecast_data):
     f = MLForecast(
         models=lgb.LGBMRegressor(random_state=0, verbosity=-1),
         freq=1,
-        lags=[24 * (i+1) for i in range(7)],
+        lags=[24 * (i + 1) for i in range(7)],
         lag_transforms={
             48: [ExponentiallyWeightedMean(alpha=0.3)],
         },
@@ -76,21 +77,24 @@ def predictions_w_intervals(fcst_with_intervals):
 # Prediction interval integration tests
 # ---------------------------------------------------------------------------
 
+
 def test_prediction_intervals_lower_horizon(fcst_with_intervals):
     """Test we can forecast horizon lower than h with prediction intervals."""
     preds_h1 = fcst_with_intervals.predict(1, level=[50, 80, 95])
     preds_h30 = fcst_with_intervals.predict(30, level=[50, 80, 95])
 
-    monotonic_count = preds_h1.filter(regex='lo|hi').apply(
-        lambda x: x.is_monotonic_increasing,
-        axis=1
-    ).sum()
+    monotonic_count = (
+        preds_h1.filter(regex="lo|hi")
+        .apply(lambda x: x.is_monotonic_increasing, axis=1)
+        .sum()
+    )
     assert monotonic_count == len(preds_h1)
 
-    monotonic_count = preds_h30.filter(regex='lo|hi').apply(
-        lambda x: x.is_monotonic_increasing,
-        axis=1
-    ).sum()
+    monotonic_count = (
+        preds_h30.filter(regex="lo|hi")
+        .apply(lambda x: x.is_monotonic_increasing, axis=1)
+        .sum()
+    )
     assert monotonic_count == len(preds_h30)
 
 
@@ -103,23 +107,24 @@ def test_prediction_intervals_error_conditions(fcst_with_intervals):
 def test_recover_point_forecasts(predictions, predictions_w_intervals):
     """Test we can recover point forecasts from interval predictions."""
     pd.testing.assert_frame_equal(
-        predictions,
-        predictions_w_intervals[predictions.columns]
+        predictions, predictions_w_intervals[predictions.columns]
     )
 
 
 def test_prediction_intervals_monotonicity(predictions_w_intervals):
     """Test monotonicity of prediction intervals."""
-    monotonic_count = predictions_w_intervals.filter(regex='lo|hi').apply(
-        lambda x: x.is_monotonic_increasing,
-        axis=1
-    ).sum()
+    monotonic_count = (
+        predictions_w_intervals.filter(regex="lo|hi")
+        .apply(lambda x: x.is_monotonic_increasing, axis=1)
+        .sum()
+    )
     assert monotonic_count == len(predictions_w_intervals)
 
 
 # ---------------------------------------------------------------------------
 # Scale-aligned conformal prediction tests
 # ---------------------------------------------------------------------------
+
 
 def test_prediction_intervals_method_validation():
     with pytest.raises(ValueError, match="method must be one of"):
@@ -144,7 +149,9 @@ def _series_scales(df, method):
 
 def test_series_scales_mad():
     """The MAD scale is correct for a known signal."""
-    df = pd.DataFrame({"unique_id": ["s1"] * 5, "ds": range(5), "y": [0.0, 1, 3, 6, 10]})
+    df = pd.DataFrame(
+        {"unique_id": ["s1"] * 5, "ds": range(5), "y": [0.0, 1, 3, 6, 10]}
+    )
     scales = _series_scales(df, "mad")
     assert "s1" in scales
     assert scales["s1"] > 0
@@ -163,33 +170,40 @@ def test_series_scales_std():
 
 def test_series_scales_flat_series():
     """Flat series gets a positive floor rather than zero."""
-    df = pd.DataFrame({
-        "unique_id": ["flat"] * 10 + ["noisy"] * 10,
-        "ds": list(range(10)) * 2,
-        "y": [5.0] * 10 + list(np.random.default_rng(0).standard_normal(10)),
-    })
+    df = pd.DataFrame(
+        {
+            "unique_id": ["flat"] * 10 + ["noisy"] * 10,
+            "ds": list(range(10)) * 2,
+            "y": [5.0] * 10 + list(np.random.default_rng(0).standard_normal(10)),
+        }
+    )
     scales = _series_scales(df, "mad")
     assert scales["flat"] > 0
 
 
 def test_series_scales_short_series():
     """Single-observation series gets a positive scale without crashing."""
-    df = pd.DataFrame({
-        "unique_id": ["short", "normal"] + ["normal"] * 9,
-        "ds": [0] + list(range(10)),
-        "y": [42.0] + list(np.arange(10, dtype=float)),
-    })
+    df = pd.DataFrame(
+        {
+            "unique_id": ["short", "normal"] + ["normal"] * 9,
+            "ds": [0] + list(range(10)),
+            "y": [42.0] + list(np.arange(10, dtype=float)),
+        }
+    )
     scales = _series_scales(df, "mad")
     assert scales["short"] > 0
 
 
 def test_series_scales_polars():
     """The per-series scales work on a polars DataFrame."""
-    df_pd = pd.DataFrame({
-        "unique_id": ["s1"] * 20,
-        "ds": range(20),
-        "y": np.arange(20, dtype=float) + np.random.default_rng(7).standard_normal(20),
-    })
+    df_pd = pd.DataFrame(
+        {
+            "unique_id": ["s1"] * 20,
+            "ds": range(20),
+            "y": np.arange(20, dtype=float)
+            + np.random.default_rng(7).standard_normal(20),
+        }
+    )
     df_pl = pl.from_pandas(df_pd)
     scales_pd = _series_scales(df_pd, "mad")
     scales_pl = _series_scales(df_pl, "mad")
@@ -212,23 +226,28 @@ def test_scale_aligned_transfer_large_target(scale_aligned_setup):
     fcst, source_series, target_series, h = scale_aligned_setup
 
     preds_src = fcst.predict(h, level=[80])
-    src_width = (preds_src["LGBMRegressor-hi-80"] - preds_src["LGBMRegressor-lo-80"]).mean()
+    src_width = (
+        preds_src["LGBMRegressor-hi-80"] - preds_src["LGBMRegressor-lo-80"]
+    ).mean()
 
-    preds_sa = fcst.transfer(target_series, ScaleAlignment()).predict(
-        h, level=[80]
-    )
+    preds_sa = fcst.transfer(target_series, ScaleAlignment()).predict(h, level=[80])
     assert "LGBMRegressor-lo-80" in preds_sa.columns
     assert preds_sa["LGBMRegressor-lo-80"].notna().all()
     assert (preds_sa["LGBMRegressor-lo-80"] <= preds_sa["LGBMRegressor-hi-80"]).all()
 
-    sa_width = (preds_sa["LGBMRegressor-hi-80"] - preds_sa["LGBMRegressor-lo-80"]).mean()
+    sa_width = (
+        preds_sa["LGBMRegressor-hi-80"] - preds_sa["LGBMRegressor-lo-80"]
+    ).mean()
     ratio = float(sa_width / src_width)
-    assert ratio > 50, f"Expected scale-aligned intervals >> source intervals, got ratio={ratio:.1f}"
+    assert ratio > 50, (
+        f"Expected scale-aligned intervals >> source intervals, got ratio={ratio:.1f}"
+    )
 
 
 # ---------------------------------------------------------------------------
 # Item 1 new API tests
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     "method, match",
@@ -247,24 +266,31 @@ def test_transfer_invalid_method_raises(scale_aligned_setup, method, match):
 # Item 2 per-series scale tests
 # ---------------------------------------------------------------------------
 
+
 def test_per_series_scale_width_proportional(scale_aligned_setup):
     """Series with 10× larger scale gets ~10× wider intervals."""
     fcst, source_series, _, h = scale_aligned_setup
 
     # Build two-series target: one at source scale, one at 10× source scale
-    rng = np.random.default_rng(99)
-    base = source_series[source_series["unique_id"] == source_series["unique_id"].unique()[0]].copy()
-    s_normal = base.copy(); s_normal["unique_id"] = "tgt_normal"
+    base = source_series[
+        source_series["unique_id"] == source_series["unique_id"].unique()[0]
+    ].copy()
+    s_normal = base.copy()
+    s_normal["unique_id"] = "tgt_normal"
     s_wide = base.copy()
     s_wide["y"] = s_wide["y"] * 10.0
     s_wide["unique_id"] = "tgt_wide"
     target_two = pd.concat([s_normal, s_wide], ignore_index=True)
 
     preds = fcst.transfer(target_two, ScaleAlignment()).predict(h, level=[80])
-    normal_w = (preds[preds["unique_id"] == "tgt_normal"]["LGBMRegressor-hi-80"]
-                - preds[preds["unique_id"] == "tgt_normal"]["LGBMRegressor-lo-80"]).mean()
-    wide_w = (preds[preds["unique_id"] == "tgt_wide"]["LGBMRegressor-hi-80"]
-              - preds[preds["unique_id"] == "tgt_wide"]["LGBMRegressor-lo-80"]).mean()
+    normal_w = (
+        preds[preds["unique_id"] == "tgt_normal"]["LGBMRegressor-hi-80"]
+        - preds[preds["unique_id"] == "tgt_normal"]["LGBMRegressor-lo-80"]
+    ).mean()
+    wide_w = (
+        preds[preds["unique_id"] == "tgt_wide"]["LGBMRegressor-hi-80"]
+        - preds[preds["unique_id"] == "tgt_wide"]["LGBMRegressor-lo-80"]
+    ).mean()
     ratio = float(wide_w / normal_w)
     assert ratio > 5.0, f"Expected ~10× width ratio, got {ratio:.2f}"
 
@@ -273,29 +299,43 @@ def test_per_series_scale_leaves_other_series_unchanged(scale_aligned_setup):
     """Scaling one target series does not change other series' widths."""
     fcst, source_series, _, h = scale_aligned_setup
 
-    base = source_series[source_series["unique_id"] == source_series["unique_id"].unique()[0]].copy()
-    s1 = base.copy(); s1["unique_id"] = "tgt_1"
-    s2 = base.copy(); s2["unique_id"] = "tgt_2"
+    base = source_series[
+        source_series["unique_id"] == source_series["unique_id"].unique()[0]
+    ].copy()
+    s1 = base.copy()
+    s1["unique_id"] = "tgt_1"
+    s2 = base.copy()
+    s2["unique_id"] = "tgt_2"
 
     # Predict with original s2 and then with scaled s2
     target_orig = pd.concat([s1, s2], ignore_index=True)
-    s2_scaled = s2.copy(); s2_scaled["y"] *= 5.0
+    s2_scaled = s2.copy()
+    s2_scaled["y"] *= 5.0
     target_scaled = pd.concat([s1, s2_scaled], ignore_index=True)
 
     p_orig = fcst.transfer(target_orig, ScaleAlignment()).predict(h, level=[80])
     p_scaled = fcst.transfer(target_scaled, ScaleAlignment()).predict(h, level=[80])
 
-    w1_orig = (p_orig[p_orig["unique_id"] == "tgt_1"]["LGBMRegressor-hi-80"]
-               - p_orig[p_orig["unique_id"] == "tgt_1"]["LGBMRegressor-lo-80"]).mean()
-    w1_scaled = (p_scaled[p_scaled["unique_id"] == "tgt_1"]["LGBMRegressor-hi-80"]
-                 - p_scaled[p_scaled["unique_id"] == "tgt_1"]["LGBMRegressor-lo-80"]).mean()
-    np.testing.assert_allclose(w1_orig, w1_scaled, rtol=1e-6,
-                               err_msg="Scaling tgt_2 should not affect tgt_1's widths")
+    w1_orig = (
+        p_orig[p_orig["unique_id"] == "tgt_1"]["LGBMRegressor-hi-80"]
+        - p_orig[p_orig["unique_id"] == "tgt_1"]["LGBMRegressor-lo-80"]
+    ).mean()
+    w1_scaled = (
+        p_scaled[p_scaled["unique_id"] == "tgt_1"]["LGBMRegressor-hi-80"]
+        - p_scaled[p_scaled["unique_id"] == "tgt_1"]["LGBMRegressor-lo-80"]
+    ).mean()
+    np.testing.assert_allclose(
+        w1_orig,
+        w1_scaled,
+        rtol=1e-6,
+        err_msg="Scaling tgt_2 should not affect tgt_1's widths",
+    )
 
 
 # ---------------------------------------------------------------------------
 # Item 5 robust scale ratio tests
 # ---------------------------------------------------------------------------
+
 
 def test_robust_ratio_recovers_3x_scale():
     """IQR ratio gives a more stable estimate than std when an outlier is present."""
@@ -340,7 +380,9 @@ def test_robust_ratio_fallback_constant_warns():
 def test_level_zero_recovers_mean(predictions, fcst_with_intervals):
     preds = fcst_with_intervals.predict(48, level=[0, 80.0])
     for col in ("LGBMRegressor-lo-0", "LGBMRegressor-hi-0"):
-        np.testing.assert_allclose(preds[col].values, predictions["LGBMRegressor"].values)
+        np.testing.assert_allclose(
+            preds[col].values, predictions["LGBMRegressor"].values
+        )
     assert "LGBMRegressor-lo-80" in preds.columns
 
 
@@ -369,7 +411,9 @@ def test_one_step_calibration_matches_broadcast_residuals(method):
 
     df = generate_daily_series(4, min_length=60, max_length=60)
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
-    fcst.fit(df, prediction_intervals=PredictionIntervals(n_windows=3, h=1, method=method))
+    fcst.fit(
+        df, prediction_intervals=PredictionIntervals(n_windows=3, h=1, method=method)
+    )
     level = [0, 80, 95]
     preds = fcst.predict(5, level=level)
     cal = fcst._calibration_
@@ -377,7 +421,9 @@ def test_one_step_calibration_matches_broadcast_residuals(method):
     residuals = np.broadcast_to(cal.residuals["LinearRegression"], (4, 3, 5))
     expected = cal.method.bounds(mean, residuals, interval_quantiles(level))
     cols = model_cols("LinearRegression", level=level)[1:]
-    np.testing.assert_allclose(preds[cols].to_numpy().T, expected.reshape(len(cols), -1))
+    np.testing.assert_allclose(
+        preds[cols].to_numpy().T, expected.reshape(len(cols), -1)
+    )
 
 
 def test_cross_validation_numpy_h_defaults_intervals():
@@ -387,7 +433,11 @@ def test_cross_validation_numpy_h_defaults_intervals():
     df = generate_daily_series(3, min_length=60, max_length=60)
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
     res = fcst.cross_validation(
-        df, n_windows=2, h=np.int64(3), prediction_intervals=PredictionIntervals(), level=[80.0]
+        df,
+        n_windows=2,
+        h=np.int64(3),
+        prediction_intervals=PredictionIntervals(),
+        level=[80.0],
     )
     assert res["LinearRegression-lo-80"].notna().all()
     fitted = fcst.fit(df, fitted=True).forecast_fitted_values(level=[80.0])

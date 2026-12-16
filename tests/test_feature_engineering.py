@@ -22,7 +22,9 @@ def test_transform_exog():
     prices = pd.concat(prices)
     prices["price2"] = prices["price"] * rng.rand(prices.shape[0])
 
-    transformed = transform_exog(prices, lags=[1, 2], lag_transforms={1: [ExpandingMean()]})
+    transformed = transform_exog(
+        prices, lags=[1, 2], lag_transforms={1: [ExpandingMean()]}
+    )
 
     prices_pl = pl.from_pandas(prices)
     transformed_pl = transform_exog(
@@ -36,7 +38,6 @@ def test_transform_exog():
 
 def test_transform_exog_num_threads_minus_one():
     """Test that transform_exog correctly handles num_threads=-1."""
-    from joblib import cpu_count
 
     rng = np.random.RandomState(0)
     series = generate_daily_series(10, equal_ends=True)

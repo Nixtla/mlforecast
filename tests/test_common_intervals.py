@@ -28,14 +28,26 @@ def test_format():
 
 def test_level_quantile_conversion():
     np.testing.assert_allclose(level_to_quantiles([80]), [0.1, 0.9])
-    np.testing.assert_allclose(level_to_quantiles([95, 80, 80.0]), [0.025, 0.1, 0.9, 0.975])
+    np.testing.assert_allclose(
+        level_to_quantiles([95, 80, 80.0]), [0.025, 0.1, 0.9, 0.975]
+    )
     assert quantiles_to_level([0.9, 0.1, 0.5, 0.025]) == [80, 95]
 
 
 def test_model_cols_order_matches_interval_quantiles():
     cols = model_cols("m", level=[95.0, 80, 80], quantiles=[0.5, 0.1])
-    assert cols == ["m", "m-lo-95", "m-lo-80", "m-hi-80", "m-hi-95", "m-ql0.1", "m-ql0.5"]
-    np.testing.assert_allclose(interval_quantiles([95.0, 80, 80]), [0.025, 0.1, 0.9, 0.975])
+    assert cols == [
+        "m",
+        "m-lo-95",
+        "m-lo-80",
+        "m-hi-80",
+        "m-hi-95",
+        "m-ql0.1",
+        "m-ql0.5",
+    ]
+    np.testing.assert_allclose(
+        interval_quantiles([95.0, 80, 80]), [0.025, 0.1, 0.9, 0.975]
+    )
 
 
 def _rank(n, q, upper):
@@ -89,7 +101,9 @@ def _sf_distribution(mean, scores, level):
 
 def _sf_error(mean, scores, level):
     margins = [
-        np.array([_rank_quantile(scores[:, t], lv / 100, True) for t in range(mean.size)])
+        np.array(
+            [_rank_quantile(scores[:, t], lv / 100, True) for t in range(mean.size)]
+        )
         for lv in level
     ]
     return np.stack([mean - m for m in reversed(margins)] + [mean + m for m in margins])
@@ -130,7 +144,9 @@ def test_prediction_intervals_validation_and_resolve():
     resolved = PredictionIntervals().resolve(5)
     assert (resolved.h, resolved.step_size) == (5, 5)
     assert isinstance(resolved.method, ConformalDistribution)
-    resolved = PredictionIntervals(h=3, step_size=1, method="conformal_error").resolve(5)
+    resolved = PredictionIntervals(h=3, step_size=1, method="conformal_error").resolve(
+        5
+    )
     assert (resolved.h, resolved.step_size) == (3, 1)
     assert isinstance(resolved.method, ConformalError)
 
@@ -169,7 +185,10 @@ def test_bootstrap_paths():
 
     paths = bootstrap_paths(step, last, residuals, 3, 100, np.random.default_rng(0))
     assert paths.shape == (100, 2, 3)
-    steps = np.diff(np.concatenate([np.broadcast_to(last[:, -1:], (100, 2, 1)), paths], axis=2), axis=2)
+    steps = np.diff(
+        np.concatenate([np.broadcast_to(last[:, -1:], (100, 2, 1)), paths], axis=2),
+        axis=2,
+    )
     np.testing.assert_allclose(np.abs(steps[:, 0]), 0.5)
     np.testing.assert_allclose(np.abs(steps[:, 1]), 1.0)
     with pytest.raises(ValueError, match="residuals must have shape"):
@@ -180,7 +199,9 @@ def test_bootstrap_paths():
 def test_level_zero_is_the_mean(method):
     rng = np.random.default_rng(0)
     mean = rng.normal(size=(3, 4))
-    bounds = method.bounds(mean, rng.normal(size=(3, 5, 4)), interval_quantiles([0, 80]))
+    bounds = method.bounds(
+        mean, rng.normal(size=(3, 5, 4)), interval_quantiles([0, 80])
+    )
     # lo-80, lo-0, hi-0, hi-80
     np.testing.assert_array_equal(bounds[1], mean)
     np.testing.assert_array_equal(bounds[2], mean)

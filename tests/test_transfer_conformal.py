@@ -43,6 +43,7 @@ def test_step_size_validation(method):
 
 def test_signed_residuals():
     from mlforecast.conformal_prediction import _signed_residuals
+
     cv = pd.DataFrame({"y": [3.0, 5.0], "m": [1.0, 7.0]})
     np.testing.assert_array_equal(_signed_residuals(cv, ["m"], "y")["m"], [2.0, -2.0])
 
@@ -157,9 +158,7 @@ def test_coverage_monotonicity(transfer_cp_setup, method):
 def test_interval_columns_present(transfer_cp_setup, method):
     preds = _predict_transfer(transfer_cp_setup, method)
     interval_columns = [
-        f"{MODEL}-{bound}-{level}"
-        for level in LEVELS
-        for bound in ("lo", "hi")
+        f"{MODEL}-{bound}-{level}" for level in LEVELS for bound in ("lo", "hi")
     ]
 
     assert set(interval_columns).issubset(preds.columns)
@@ -254,6 +253,7 @@ def test_methods_produce_different_widths(transfer_cp_setup):
 # ---------------------------------------------------------------------------
 # Item 5: n_windows tests
 # ---------------------------------------------------------------------------
+
 
 def test_error_scaled_n_windows_1_works():
     """ErrorScaling with n_windows=1 completes without error."""
@@ -383,8 +383,12 @@ def test_frozen_backtest_unequal_length_series(method):
     preds = mlf.transfer(target, method()).predict(h=h, level=[90])
     lo = preds["LGBMRegressor-lo-90"].to_numpy()
     hi = preds["LGBMRegressor-hi-90"].to_numpy()
-    assert np.isfinite(lo).all(), f"{method.__name__}: lower bounds contain non-finite values"
-    assert np.isfinite(hi).all(), f"{method.__name__}: upper bounds contain non-finite values"
+    assert np.isfinite(lo).all(), (
+        f"{method.__name__}: lower bounds contain non-finite values"
+    )
+    assert np.isfinite(hi).all(), (
+        f"{method.__name__}: upper bounds contain non-finite values"
+    )
     assert (lo <= hi).all()
 
 
@@ -409,7 +413,9 @@ def test_point_forecasts_invariant_across_transfer_methods():
 
     def fresh_fit():
         mlf = MLForecast(
-            models=lightgbm.LGBMRegressor(n_estimators=10, random_state=0, verbosity=-1),
+            models=lightgbm.LGBMRegressor(
+                n_estimators=10, random_state=0, verbosity=-1
+            ),
             lags=[1, 2],
             freq="D",
             target_transforms=[Differences([1])],
@@ -453,7 +459,9 @@ def test_pooled_offsets_bias_warning():
     from mlforecast.conformal_prediction import _SignedSplit, _offsets, _warn_biased
 
     # All-negative residuals → interval entirely below point forecast
-    residuals = np.array([-5.0, -4.0, -6.0, -5.5, -4.5, -6.5, -5.0, -4.8]).reshape(1, -1, 1)
+    residuals = np.array([-5.0, -4.0, -6.0, -5.5, -4.5, -6.5, -5.0, -4.8]).reshape(
+        1, -1, 1
+    )
     offsets = _offsets(_SignedSplit(), residuals, interval_quantiles([90]), 2)
     with pytest.warns(UserWarning, match="over-predicts"):
         _warn_biased(offsets[:, 0], [90, 90.0])
@@ -598,9 +606,7 @@ def _transfer_setup(pi_method="conformal_error", transforms=False):
     )
     fcst.fit(
         src,
-        prediction_intervals=PredictionIntervals(
-            n_windows=5, h=3, method=pi_method
-        ),
+        prediction_intervals=PredictionIntervals(n_windows=5, h=3, method=pi_method),
     )
     return fcst, tgt
 
@@ -726,9 +732,9 @@ def test_recalibrate_horizon_messages_point_to_recalibration():
 def test_scale_aligned_scale_estimators_on_one_fit():
     fcst, tgt = _transfer_setup()
     preds = {
-        est: fcst.transfer(
-            tgt, ScaleAlignment(scale_estimator=est)
-        ).predict(3, level=[80])
+        est: fcst.transfer(tgt, ScaleAlignment(scale_estimator=est)).predict(
+            3, level=[80]
+        )
         for est in ("mad", "std")
     }
     assert not np.allclose(preds["mad"][f"{LR}-lo-80"], preds["std"][f"{LR}-lo-80"])
@@ -950,9 +956,7 @@ def test_cross_validation_frozen_windows_warn_series_after_first_window():
             level=[80],
             prediction_intervals=PredictionIntervals(n_windows=2, h=3),
         )
-    messages = [
-        str(w.message) for w in record if "didn't calibrate" in str(w.message)
-    ]
+    messages = [str(w.message) for w in record if "didn't calibrate" in str(w.message)]
     assert len(messages) == 1
     assert "['late']" in messages[0]
     first_frozen = res["cutoff"].drop_duplicates().nsmallest(2).max()
@@ -1003,7 +1007,10 @@ def test_load_older_layout_raises(tmp_path):
     fcst.save(tmp_path)
     with open(tmp_path / "intervals.pkl", "wb") as f:
         cloudpickle.dump(
-            {"scores": fcst._calibration_.residuals, "settings": fcst.prediction_intervals},
+            {
+                "scores": fcst._calibration_.residuals,
+                "settings": fcst.prediction_intervals,
+            },
             f,
         )
     with pytest.raises(ValueError, match="saved by an older version"):

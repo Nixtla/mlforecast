@@ -1,5 +1,6 @@
 """Equivalence tests: vectorized per-series scales vs the frozen reference
 in tests/_conformal_reference.py (rtol=1e-9)."""
+
 import warnings
 
 import numpy as np
@@ -19,6 +20,7 @@ RTOL = 1e-9
 # Synthetic data builders
 # ---------------------------------------------------------------------------
 
+
 def make_series_df(n_series=30, seed=0):
     """Long-format series df including length-1, length-2 and flat edge cases."""
     rng = np.random.default_rng(seed)
@@ -36,15 +38,14 @@ def make_series_df(n_series=30, seed=0):
         )
     frames.append(pd.DataFrame({"unique_id": "single", "ds": [0], "y": [3.5]}))
     frames.append(pd.DataFrame({"unique_id": "pair", "ds": [0, 1], "y": [1.0, 4.0]}))
-    frames.append(
-        pd.DataFrame({"unique_id": "flat", "ds": np.arange(10), "y": 2.0})
-    )
+    frames.append(pd.DataFrame({"unique_id": "flat", "ds": np.arange(10), "y": 2.0}))
     return pd.concat(frames, ignore_index=True)
 
 
 # ---------------------------------------------------------------------------
 # 1. _raw_series_scales + _floor_series_scales
 # ---------------------------------------------------------------------------
+
 
 def make_scales_df(backend, id_dtype, shuffle):
     df = make_series_df()
@@ -100,7 +101,9 @@ def test_raw_series_scales(backend, id_dtype, shuffle):
             np.testing.assert_allclose(
                 raw[method][uid], value, rtol=RTOL, atol=1e-12, err_msg=str(uid)
             )
-    single, pair, flat = make_scales_df("pandas", id_dtype, False)["unique_id"].unique()[-3:]
+    single, pair, flat = make_scales_df("pandas", id_dtype, False)[
+        "unique_id"
+    ].unique()[-3:]
     assert raw["mad"][single] == raw["std"][single] == 3.5
     assert raw["std"][pair] == 3.0
     assert raw["mad"][flat] == raw["std"][flat] == 0.0

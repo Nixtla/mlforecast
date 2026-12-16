@@ -60,13 +60,13 @@ def grouped_expanding_mean_df():
 
 @pytest.fixture(scope="session")
 def setup_forecast_data():
-    df = pd.read_parquet('https://datasets-nixtla.s3.amazonaws.com/m4-hourly.parquet')
-    ids = df['unique_id'].unique()
+    df = pd.read_parquet("https://datasets-nixtla.s3.amazonaws.com/m4-hourly.parquet")
+    ids = df["unique_id"].unique()
     random.seed(0)
     sample_ids = random.choices(ids, k=4)
-    sample_df = df[df['unique_id'].isin(sample_ids)]
+    sample_df = df[df["unique_id"].isin(sample_ids)]
     horizon = 48
-    valid = sample_df.groupby('unique_id').tail(horizon)
+    valid = sample_df.groupby("unique_id").tail(horizon)
     train = sample_df.drop(valid.index)
     return df, train, valid
 
@@ -76,7 +76,9 @@ def scale_aligned_setup():
     """Source series at normal scale; target series scaled up ×400."""
     rng = np.random.default_rng(42)  # noqa: F841
     n_source = 4
-    source_series = generate_daily_series(n_source, min_length=60, max_length=80, seed=0)
+    source_series = generate_daily_series(
+        n_source, min_length=60, max_length=80, seed=0
+    )
     target_series = source_series.copy()
     target_series["y"] = target_series["y"] * 400.0
 

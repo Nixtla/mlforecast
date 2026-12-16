@@ -1653,7 +1653,9 @@ def test_partition_backup_restore_with_dynamic_buckets(engine):
         models=[_NanTolerant()],
         freq=1,
         lags=[1],
-        lag_transforms={1: [RollingMean(2, min_samples=1, bucket_by=["unique_id", "promo"])]},
+        lag_transforms={
+            1: [RollingMean(2, min_samples=1, bucket_by=["unique_id", "promo"])]
+        },
     )
     fcst.fit(
         df,
@@ -1864,9 +1866,7 @@ def test_partition_update_sparse_then_dense(engine):
     def _build():
         return TimeSeries(
             freq=1,
-            lag_transforms={
-                1: [RollingMean(2, min_samples=1, bucket_by=["promo"])]
-            },
+            lag_transforms={1: [RollingMean(2, min_samples=1, bucket_by=["promo"])]},
         )
 
     base = {
@@ -2013,9 +2013,7 @@ def test_partition_cv_fold_independent(engine):
     fcst = MLForecast(
         models=[HistGradientBoostingRegressor(max_iter=5)],
         freq=1,
-        lag_transforms={
-            1: [RollingMean(2, min_samples=1, bucket_by=["promo"])]
-        },
+        lag_transforms={1: [RollingMean(2, min_samples=1, bucket_by=["promo"])]},
     )
     cv = fcst.cross_validation(df, n_windows=2, h=2, static_features=[])
     assert len(cv) == 2 * 2 * 2  # n_windows * h * n_series
@@ -2076,9 +2074,7 @@ class TestValidateDataWarning:
             assert caught[0].filename == __file__
 
     def test_warns_bucket_by(self):
-        fcst = self._make_fcst(
-            {1: [RollingMean(window_size=2, bucket_by=["brand"])]}
-        )
+        fcst = self._make_fcst({1: [RollingMean(window_size=2, bucket_by=["brand"])]})
         df = self._make_simple_df()
         with pytest.warns(UserWarning, match="Pooled.*validate_data"):
             fcst.preprocess(df, static_features=["brand"], validate_data=False)
@@ -2439,12 +2435,8 @@ def test_fast_vs_slow_equivalence(tfm_factory, lag):
 @pytest.mark.parametrize("lag", _LAGS)
 def test_fast_vs_slow_partition(tfm_factory, lag):
     """Same view/direct invariant with bucket_by buckets."""
-    _assert_view_matches_direct(
-        tfm_factory, lag, {"bucket_by": ["promo"]}, None
-    )
-    _assert_view_matches_direct(
-        tfm_factory, lag, {"bucket_by": ["grp", "promo"]}, None
-    )
+    _assert_view_matches_direct(tfm_factory, lag, {"bucket_by": ["promo"]}, None)
+    _assert_view_matches_direct(tfm_factory, lag, {"bucket_by": ["grp", "promo"]}, None)
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
@@ -2493,7 +2485,11 @@ def test_fast_vs_slow_id_key_with_nan(engine, lag):
     ts_slow = TimeSeries(
         freq=1,
         lag_transforms={
-            lag: [RollingMean(window_size=2, min_samples=1, bucket_by=["unique_id", "promo"])]
+            lag: [
+                RollingMean(
+                    window_size=2, min_samples=1, bucket_by=["unique_id", "promo"]
+                )
+            ]
         },
     )
     ts_slow._fit(
@@ -2546,11 +2542,7 @@ def test_partition_predict_x_df_partition_column_has_nan(engine):
         freq=1,
         lags=[1],
         lag_transforms={
-            1: [
-                RollingMean(
-                    window_size=2, min_samples=1, bucket_by=["promo"]
-                )
-            ]
+            1: [RollingMean(window_size=2, min_samples=1, bucket_by=["promo"])]
         },
     )
     fcst.fit(df, static_features=[], non_feature_cols=["promo"])
@@ -2596,9 +2588,7 @@ def test_static_dynamic_key_null_scope_resolves_at_predict(engine):
             "promo": [0, 1, 0, 1, 0, 1] * 3,
         },
     )
-    tfm = RollingMean(
-        window_size=2, min_samples=1, bucket_by=["discount", "promo"]
-    )
+    tfm = RollingMean(window_size=2, min_samples=1, bucket_by=["discount", "promo"])
     ts = TimeSeries(freq=1, lag_transforms={1: [tfm]})
     ts.fit_transform(
         df,
@@ -2654,9 +2644,7 @@ def test_fractional_float_partition_feature_parity_across_engines():
     }
     outs = []
     for engine in ["pandas", "polars"]:
-        tfm = RollingMean(
-            window_size=2, min_samples=1, bucket_by=["discount"]
-        )
+        tfm = RollingMean(window_size=2, min_samples=1, bucket_by=["discount"])
         col = tfm._get_name(1)
         ts = TimeSeries(freq=1, lag_transforms={1: [tfm]})
         res = ts.fit_transform(
@@ -2738,9 +2726,7 @@ def test_partition_ewm_skips_missing_parent_ordinals():
     alpha = 0.5
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        tfm = ExponentiallyWeightedMean(
-            alpha=alpha, bucket_by=["promo"]
-        )
+        tfm = ExponentiallyWeightedMean(alpha=alpha, bucket_by=["promo"])
     ts = TimeSeries(freq=1, lag_transforms={1: [tfm]})
     result = ts.fit_transform(
         df,
@@ -2818,9 +2804,7 @@ def test_dynamic_key_ewm_uses_timestamp_mean_once():
     alpha = 0.5
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        tfm = ExponentiallyWeightedMean(
-            alpha=alpha, bucket_by=["promo"]
-        )
+        tfm = ExponentiallyWeightedMean(alpha=alpha, bucket_by=["promo"])
     ts = TimeSeries(freq=1, lag_transforms={1: [tfm]})
     result = ts.fit_transform(
         df,
@@ -3811,9 +3795,7 @@ def test_time_agg_seasonal_slow_path_literal(engine):
         )
     ]
     out = _fit_and_collect(engine, 1, tfms, y_a, y_b, 6, grp="X")
-    col = (
-        "bucketby_grp_seasonal_rolling_mean_lag1_season_length2_window_size2_time_aggsum"
-    )
+    col = "bucketby_grp_seasonal_rolling_mean_lag1_season_length2_window_size2_time_aggsum"
     np.testing.assert_allclose(
         out[col]["preprocess"],
         [np.nan, np.nan, np.nan, 22.0, 33.0, 44.0],
@@ -3986,20 +3968,20 @@ def test_min_samples_default_resolution():
     assert _resolve_min_samples(RollingMean(7, global_=True)) == 7
     assert _resolve_min_samples(RollingMean(7, bucket_by=["brand"])) == 7
     assert _resolve_min_samples(RollingMean(7, bucket_by=["unique_id", "promo"])) == 1
-    assert (
-        _resolve_min_samples(RollingMean(7, bucket_by=["promo"])) == 7
-    )
-    assert (
-        _resolve_min_samples(RollingMean(7, bucket_by=["brand", "promo"]))
-        == 7
-    )
+    assert _resolve_min_samples(RollingMean(7, bucket_by=["promo"])) == 7
+    assert _resolve_min_samples(RollingMean(7, bucket_by=["brand", "promo"])) == 7
     # explicit values are never overridden
     assert (
-        _resolve_min_samples(RollingMean(7, min_samples=3, bucket_by=["unique_id", "promo"])) == 3
+        _resolve_min_samples(
+            RollingMean(7, min_samples=3, bucket_by=["unique_id", "promo"])
+        )
+        == 3
     )
     assert (
         _resolve_min_samples(
-            SeasonalRollingMean(season_length=7, window_size=4, bucket_by=["unique_id", "promo"])
+            SeasonalRollingMean(
+                season_length=7, window_size=4, bucket_by=["unique_id", "promo"]
+            )
         )
         == 1
     )
@@ -4810,7 +4792,9 @@ _STD_IDS = [
 
 
 @pytest.mark.parametrize(
-    "mode", [dict(global_=True), dict(bucket_by=["brand"])], ids=["global", "static_key"]
+    "mode",
+    [dict(global_=True), dict(bucket_by=["brand"])],
+    ids=["global", "static_key"],
 )
 @pytest.mark.parametrize("make_tfm, reference", _STD_CASES, ids=_STD_IDS)
 def test_pooled_std_is_precise_on_offset_data(make_tfm, reference, mode):
@@ -5093,7 +5077,11 @@ def _gate_df(engine, n_times, promo_ordinals):
 @pytest.mark.parametrize(
     "tfm_factory,promo_ordinals,expected",
     [
-        (lambda: ExpandingMean(bucket_by=["unique_id", "promo"]), (0, _GATE_CELLS), 1.0),
+        (
+            lambda: ExpandingMean(bucket_by=["unique_id", "promo"]),
+            (0, _GATE_CELLS),
+            1.0,
+        ),
         (lambda: ExpandingMin(bucket_by=["unique_id", "promo"]), (0, _GATE_CELLS), 1.0),
         (lambda: ExpandingMax(bucket_by=["unique_id", "promo"]), (0, _GATE_CELLS), 1.0),
         (
@@ -5102,7 +5090,11 @@ def _gate_df(engine, n_times, promo_ordinals):
             1.0,
         ),
         # std needs two observations to clear its own `n > 1` gate
-        (lambda: ExpandingStd(bucket_by=["unique_id", "promo"]), (0, 1, _GATE_CELLS), 2**-0.5),
+        (
+            lambda: ExpandingStd(bucket_by=["unique_id", "promo"]),
+            (0, 1, _GATE_CELLS),
+            2**-0.5,
+        ),
     ],
     ids=[
         "ExpandingMean",
@@ -5288,7 +5280,8 @@ def test_id_key_bucket_uniques(engine, bucket_by, expected):
         },
     )
     ts = TimeSeries(
-        freq=1, lag_transforms={1: [RollingMean(2, bucket_by=["unique_id", *bucket_by])]}
+        freq=1,
+        lag_transforms={1: [RollingMean(2, bucket_by=["unique_id", *bucket_by])]},
     )
     ts.fit_transform(
         df,
@@ -5397,7 +5390,9 @@ def test_update_missing_partition_key_mutates_nothing(engine):
 def test_update_empty_frame_without_partition_key(engine):
     ts = TimeSeries(
         freq=1,
-        lag_transforms={1: [RollingMean(2, min_samples=1, bucket_by=["unique_id", "price"])]},
+        lag_transforms={
+            1: [RollingMean(2, min_samples=1, bucket_by=["unique_id", "price"])]
+        },
     )
     ts.fit_transform(
         _update_validation_df(engine),
@@ -5423,9 +5418,7 @@ def test_static_partition_key_with_pd_na_shares_one_bucket():
                 "k": pd.array(np.repeat(keys, 3), dtype="string"),
             }
         )
-        ts = TimeSeries(
-            freq=1, lag_transforms={1: [RollingMean(2, bucket_by=["k"])]}
-        )
+        ts = TimeSeries(freq=1, lag_transforms={1: [RollingMean(2, bucket_by=["k"])]})
         fitted = ts.fit_transform(
             df,
             id_col="unique_id",

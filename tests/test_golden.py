@@ -172,7 +172,9 @@ def _assert_matches(result, path, drop=(), update=UPDATE):
             result.to_parquet(path, index=False)
         expected = pd.read_parquet(path)
         pd.testing.assert_frame_equal(
-            result.drop(columns=list(drop)), expected.drop(columns=list(drop)), rtol=1e-6
+            result.drop(columns=list(drop)),
+            expected.drop(columns=list(drop)),
+            rtol=1e-6,
         )
 
 

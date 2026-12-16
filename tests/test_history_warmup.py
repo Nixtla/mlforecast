@@ -297,7 +297,9 @@ def test_history_warmup_calibration_state_defaults():
         warmed.save(savedir)  # must not raise despite no calibration state
 
     calibrated = _new_fcst("local")
-    calibrated.fit(df.copy(), prediction_intervals=PredictionIntervals(n_windows=2, h=1))
+    calibrated.fit(
+        df.copy(), prediction_intervals=PredictionIntervals(n_windows=2, h=1)
+    )
     calibration_before = calibrated._calibration_
     calibrated.history_warmup(df.copy())
     assert calibrated._calibration_ is calibration_before
