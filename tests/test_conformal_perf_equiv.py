@@ -5,6 +5,7 @@ mlforecast/conformal_prediction.py taken before the performance rewrite.
 Every test here must pass both BEFORE and AFTER the rewrite (the rewrite
 is tolerance-equal, rtol=1e-9).
 """
+
 import warnings
 
 import numpy as np
@@ -24,6 +25,7 @@ RTOL = 1e-9
 # Synthetic data builders
 # ---------------------------------------------------------------------------
 
+
 def make_series_df(n_series=30, seed=0):
     """Long-format series df including length-1, length-2 and flat edge cases."""
     rng = np.random.default_rng(seed)
@@ -41,14 +43,13 @@ def make_series_df(n_series=30, seed=0):
         )
     frames.append(pd.DataFrame({"unique_id": "single", "ds": [0], "y": [3.5]}))
     frames.append(pd.DataFrame({"unique_id": "pair", "ds": [0, 1], "y": [1.0, 4.0]}))
-    frames.append(
-        pd.DataFrame({"unique_id": "flat", "ds": np.arange(10), "y": 2.0})
-    )
+    frames.append(pd.DataFrame({"unique_id": "flat", "ds": np.arange(10), "y": 2.0}))
     return pd.concat(frames, ignore_index=True)
 
 
-def make_cs_df(n_windows=2, n_series=8, cs_h=6, models=("m1", "m2"), seed=1,
-               backend="pandas"):
+def make_cs_df(
+    n_windows=2, n_series=8, cs_h=6, models=("m1", "m2"), seed=1, backend="pandas"
+):
     """Calibration-scores df whose row order matches reshape(n_windows, n_series, cs_h)."""
     rng = np.random.default_rng(seed)
     uids = [f"id_{s:03d}" for s in range(n_series)]
@@ -63,8 +64,7 @@ def make_cs_df(n_windows=2, n_series=8, cs_h=6, models=("m1", "m2"), seed=1,
     return pl.from_pandas(df) if backend == "polars" else df
 
 
-def make_fcst_df(n_target=4, horizon=5, models=("m1", "m2"), seed=3,
-                 backend="pandas"):
+def make_fcst_df(n_target=4, horizon=5, models=("m1", "m2"), seed=3, backend="pandas"):
     rng = np.random.default_rng(seed)
     uids = [f"tgt_{s}" for s in range(n_target)]
     df = pd.DataFrame(
@@ -94,6 +94,7 @@ def assert_frames_close(actual, expected, skip=("unique_id", "ds", "cutoff")):
 # ---------------------------------------------------------------------------
 # 1. _raw_series_scales + _floor_series_scales
 # ---------------------------------------------------------------------------
+
 
 def make_scales_df(backend, id_dtype, shuffle):
     df = make_series_df()
@@ -149,7 +150,9 @@ def test_raw_series_scales(backend, id_dtype, shuffle):
             np.testing.assert_allclose(
                 raw[method][uid], value, rtol=RTOL, atol=1e-12, err_msg=str(uid)
             )
-    single, pair, flat = make_scales_df("pandas", id_dtype, False)["unique_id"].unique()[-3:]
+    single, pair, flat = make_scales_df("pandas", id_dtype, False)[
+        "unique_id"
+    ].unique()[-3:]
     assert raw["mad"][single] == raw["std"][single] == 3.5
     assert raw["std"][pair] == 3.0
     assert raw["mad"][flat] == raw["std"][flat] == 0.0
@@ -170,6 +173,7 @@ def test_raw_series_scales_large_int_target(backend):
 # 2. _apply_scale_alignment
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("backend", ["pandas", "polars"])
 def test_apply_scale_alignment_equiv(backend):
     cs_df = make_cs_df(backend=backend)
@@ -181,9 +185,7 @@ def test_apply_scale_alignment_equiv(backend):
             actual[m].to_numpy(), expected[m].to_numpy(), rtol=RTOL
         )
     for col in ("unique_id", "ds", "cutoff"):
-        np.testing.assert_array_equal(
-            actual[col].to_numpy(), expected[col].to_numpy()
-        )
+        np.testing.assert_array_equal(actual[col].to_numpy(), expected[col].to_numpy())
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +236,7 @@ def test_interval_equiv(backend, fn_name, is_transfer, horizon):
 # ---------------------------------------------------------------------------
 # 4. interval rescaling helper (replaces forecast.py triple loop)
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("backend", ["pandas", "polars"])
 def test_rescale_interval_columns_equiv(backend):

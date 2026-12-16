@@ -43,13 +43,16 @@ def test_step_size_validation(method):
 
 def test_compute_conformity_scores_signed():
     from mlforecast.conformal_prediction import compute_conformity_scores
-    cv = pd.DataFrame({
-        "unique_id": ["a", "a"],
-        "ds":        [1, 2],
-        "cutoff":    [0, 0],
-        "y":         [3.0, 5.0],
-        "m":         [1.0, 7.0],
-    })
+
+    cv = pd.DataFrame(
+        {
+            "unique_id": ["a", "a"],
+            "ds": [1, 2],
+            "cutoff": [0, 0],
+            "y": [3.0, 5.0],
+            "m": [1.0, 7.0],
+        }
+    )
     # unsigned: |y - pred|
     unsigned = compute_conformity_scores(cv.copy(), ["m"], "y")
     assert list(unsigned["m"]) == [2.0, 2.0]
@@ -169,9 +172,7 @@ def test_coverage_monotonicity(transfer_cp_setup, method):
 def test_interval_columns_present(transfer_cp_setup, method):
     preds = _predict_transfer(transfer_cp_setup, method)
     interval_columns = [
-        f"{MODEL}-{bound}-{level}"
-        for level in LEVELS
-        for bound in ("lo", "hi")
+        f"{MODEL}-{bound}-{level}" for level in LEVELS for bound in ("lo", "hi")
     ]
 
     assert set(interval_columns).issubset(preds.columns)
@@ -266,6 +267,7 @@ def test_methods_produce_different_widths(transfer_cp_setup):
 # ---------------------------------------------------------------------------
 # Item 5: n_windows tests
 # ---------------------------------------------------------------------------
+
 
 def test_error_scaled_n_windows_1_works():
     """ErrorScaling with n_windows=1 completes without error."""
@@ -395,8 +397,12 @@ def test_frozen_backtest_unequal_length_series(method):
     preds = mlf.transfer(target, method()).predict(h=h, level=[90])
     lo = preds["LGBMRegressor-lo-90"].to_numpy()
     hi = preds["LGBMRegressor-hi-90"].to_numpy()
-    assert np.isfinite(lo).all(), f"{method.__name__}: lower bounds contain non-finite values"
-    assert np.isfinite(hi).all(), f"{method.__name__}: upper bounds contain non-finite values"
+    assert np.isfinite(lo).all(), (
+        f"{method.__name__}: lower bounds contain non-finite values"
+    )
+    assert np.isfinite(hi).all(), (
+        f"{method.__name__}: upper bounds contain non-finite values"
+    )
     assert (lo <= hi).all()
 
 
@@ -421,7 +427,9 @@ def test_point_forecasts_invariant_across_transfer_methods():
 
     def fresh_fit():
         mlf = MLForecast(
-            models=lightgbm.LGBMRegressor(n_estimators=10, random_state=0, verbosity=-1),
+            models=lightgbm.LGBMRegressor(
+                n_estimators=10, random_state=0, verbosity=-1
+            ),
             lags=[1, 2],
             freq="D",
             target_transforms=[Differences([1])],
@@ -458,11 +466,13 @@ def test_add_transfer_intervals_shape_and_nesting():
     scores = rng.normal(0, 1, size=n_cal * horizon)  # signed residuals
 
     cs_df = pd.DataFrame({"m": scores})
-    fcst_df = pd.DataFrame({
-        "unique_id": np.repeat(["a", "b", "c"], horizon),
-        "ds": list(range(horizon)) * n_series,
-        "m": rng.normal(5, 1, n_series * horizon),
-    })
+    fcst_df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(["a", "b", "c"], horizon),
+            "ds": list(range(horizon)) * n_series,
+            "m": rng.normal(5, 1, n_series * horizon),
+        }
+    )
 
     result = _add_transfer_intervals(
         fcst_df,
@@ -497,11 +507,13 @@ def test_add_transfer_intervals_bias_warning():
     horizon = 2
     # All-negative scores → interval entirely below point forecast
     cs_df = pd.DataFrame({"m": [-5.0, -4.0, -6.0, -5.5, -4.5, -6.5, -5.0, -4.8]})
-    fcst_df = pd.DataFrame({
-        "unique_id": ["a", "a"],
-        "ds": [1, 2],
-        "m": [10.0, 10.0],
-    })
+    fcst_df = pd.DataFrame(
+        {
+            "unique_id": ["a", "a"],
+            "ds": [1, 2],
+            "m": [10.0, 10.0],
+        }
+    )
 
     with _warnings.catch_warnings(record=True) as caught:
         _warnings.simplefilter("always")
@@ -659,9 +671,7 @@ def _transfer_setup(pi_method="conformal_error", transforms=False):
     )
     fcst.fit(
         src,
-        prediction_intervals=PredictionIntervals(
-            n_windows=5, h=3, method=pi_method
-        ),
+        prediction_intervals=PredictionIntervals(n_windows=5, h=3, method=pi_method),
     )
     return fcst, tgt
 
@@ -787,9 +797,9 @@ def test_recalibrate_horizon_messages_point_to_recalibration():
 def test_scale_aligned_scale_estimators_on_one_fit():
     fcst, tgt = _transfer_setup()
     preds = {
-        est: fcst.transfer(
-            tgt, ScaleAlignment(scale_estimator=est)
-        ).predict(3, level=[80])
+        est: fcst.transfer(tgt, ScaleAlignment(scale_estimator=est)).predict(
+            3, level=[80]
+        )
         for est in ("mad", "std")
     }
     assert not np.allclose(preds["mad"][f"{LR}-lo-80"], preds["std"][f"{LR}-lo-80"])
@@ -1011,9 +1021,7 @@ def test_cross_validation_frozen_windows_warn_series_after_first_window():
             level=[80],
             prediction_intervals=PredictionIntervals(n_windows=2, h=3),
         )
-    messages = [
-        str(w.message) for w in record if "didn't calibrate" in str(w.message)
-    ]
+    messages = [str(w.message) for w in record if "didn't calibrate" in str(w.message)]
     assert len(messages) == 1
     assert "['late']" in messages[0]
     first_frozen = res["cutoff"].drop_duplicates().nsmallest(2).max()
@@ -1064,7 +1072,10 @@ def test_load_older_layout_raises(tmp_path):
     fcst.save(tmp_path)
     with open(tmp_path / "intervals.pkl", "wb") as f:
         cloudpickle.dump(
-            {"scores": fcst._calibration_.scores, "settings": fcst.prediction_intervals},
+            {
+                "scores": fcst._calibration_.scores,
+                "settings": fcst.prediction_intervals,
+            },
             f,
         )
     with pytest.raises(ValueError, match="saved by an older version"):

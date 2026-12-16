@@ -1152,8 +1152,7 @@ class TimeSeries:
         # rather than from series lengths, so a gap inside a series leaves an
         # empty cell instead of shifting every later row by one.
         times = np.asarray(sorted_df[time_col].to_numpy())
-        _, row_ord = np.unique(times, return_inverse=True)
-        row_ord = row_ord.astype(np.int64, copy=False).ravel()
+        row_ord = pd.factorize(times, sort=True)[0].astype(np.int64, copy=False)
         n_ordinals = int(row_ord.max()) + 1
         statics = self.static_features_
         row_cols = [
@@ -1346,22 +1345,22 @@ class TimeSeries:
             for f in self.date_features
             if not all(name in df_cols for name in self._date_feature_output_names(f))
         ]
-        keep_cols: Optional[List[str]] = None
+        # pandas X is assembled from the arrays it needs, without filtering and
+        # extending a frame only to copy a subset of it
+        build_x = return_X_y and isinstance(df, pd.DataFrame)
+        row_mask: Optional[np.ndarray] = None
         if return_X_y:
-            # only keep what X needs, so the row filter doesn't copy the rest
             if self.weight_col is not None:
                 x_cols = [self.weight_col, *self.features_order_]
             else:
                 x_cols = self.features_order_
-            keep_cols = [c for c in x_cols if c in df_cols]
-            # a polars frame with no columns has no rows
-            if date_features or not keep_cols:
-                keep_cols.append(self.time_col)
-            if not isinstance(df, pd.DataFrame):
-                # zero-copy on polars; on pandas it's a copy, so it's merged
-                # into the row filter below
+            if not build_x:
+                # only keep what X needs, so the row filter doesn't copy the rest
+                keep_cols = [c for c in x_cols if c in df_cols]
+                # a polars frame with no columns has no rows
+                if date_features or not keep_cols:
+                    keep_cols.append(self.time_col)
                 df = df[keep_cols]
-                keep_cols = None
 
         self._dropped_series: Optional[np.ndarray] = None
         if not keep_rows.all():
@@ -1369,11 +1368,11 @@ class TimeSeries:
             for k, v in features.items():
                 features[k] = v[keep_rows]
             target = target[keep_rows]
-            if keep_cols is not None:
-                df = df.loc[keep_rows, keep_cols]
+            if build_x:
+                row_mask = keep_rows
             else:
                 df = ufp.filter_with_mask(df, keep_rows)
-            df = ufp.copy_if_pandas(df, deep=False)
+                df = ufp.copy_if_pandas(df, deep=False)
             # a series that ends on a null target still has training rows
             keep_sorted = (
                 keep_rows if self._sort_idxs is None else keep_rows[self._sort_idxs]
@@ -1388,7 +1387,7 @@ class TimeSeries:
                     "These series won't show up if you use `MLForecast.forecast_fitted_values()`.\n"
                     "You can set `dropna=False` or use transformations that require less samples to mitigate this"
                 )
-        else:
+        elif not build_x:
             # we'll be assigning columns below; copy_if_pandas is a no-op on polars (immutable)
             df = ufp.copy_if_pandas(df, deep=False)
 
@@ -1397,23 +1396,33 @@ class TimeSeries:
         del self._restore_idxs, self._sort_idxs
 
         # lag transforms
+        new_cols: Dict[str, Any] = {}
         for feat in self.transforms.keys():
             if feat in features:
-                df = ufp.assign_columns(df, feat, features[feat])
+                if build_x:
+                    new_cols[feat] = features[feat]
+                else:
+                    df = ufp.assign_columns(df, feat, features[feat])
 
         # date features
         if date_features:
-            unique_dates = df[self.time_col].unique()
+            times = df[self.time_col]
+            if row_mask is not None:
+                times = times[row_mask]
+            unique_dates = times.unique()
             # pandas positional-map fast path; narwhals rewrite would regress this hot path
             if isinstance(df, pd.DataFrame):
                 # all kinds of trickery to make this fast
                 unique_dates = pd.Index(unique_dates)
-                restore_idxs = unique_dates.get_indexer(df[self.time_col])
+                restore_idxs = unique_dates.get_indexer(times)
                 for feature in date_features:
                     for feat_name, feat_vals in self._compute_date_feature(
                         unique_dates, feature
                     ).items():
-                        df[feat_name] = feat_vals[restore_idxs]
+                        if build_x:
+                            new_cols[feat_name] = feat_vals[restore_idxs]
+                        else:
+                            df[feat_name] = feat_vals[restore_idxs]
             # backend-specific date-feature fast path (pandas positional-map + polars expr build); kept for performance
             elif isinstance(df, pl_DataFrame):
                 exprs = []
@@ -1440,7 +1449,10 @@ class TimeSeries:
 
         # assemble return
         if return_X_y:
-            X = df[x_cols]
+            if build_x:
+                X = self._assemble_X(df, x_cols, new_cols, row_mask)
+            else:
+                X = df[x_cols]
             if as_numpy:
                 X = ufp.to_numpy(X)
             return X, target
@@ -1456,6 +1468,28 @@ class TimeSeries:
             df = ufp.copy_if_pandas(df, deep=False)
             df = ufp.assign_columns(df, self.target_col, target)
         return df
+
+    @staticmethod
+    def _assemble_X(
+        df: pd.DataFrame,
+        x_cols: List[str],
+        new_cols: Dict[str, Any],
+        row_mask: Optional[np.ndarray],
+    ) -> pd.DataFrame:
+        data = {}
+        for col in x_cols:
+            if col in data:
+                continue
+            if col in new_cols:
+                data[col] = new_cols[col]
+            else:
+                values = df[col].array
+                # copied either way, so X never shares memory with the input
+                data[col] = values.copy() if row_mask is None else values[row_mask]
+        index = df.index if row_mask is None else df.index[row_mask]
+        # columns keeps repeated names, which the dict alone would collapse
+        columns = pd.Index(x_cols, name=df.columns.name)
+        return pd.DataFrame(data, index=index, columns=columns, copy=False)
 
     def _transform_per_horizon(
         self,

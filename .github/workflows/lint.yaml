@@ -32,3 +32,6 @@ jobs:
 
       - name: Run pre-commit
         run: uv run pre-commit run --all-files
+
+      - name: Check import contracts
+        run: uv run lint-imports

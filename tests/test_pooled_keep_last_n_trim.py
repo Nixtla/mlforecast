@@ -263,9 +263,7 @@ def test_g2_1_trimmed_predictions_match_untrimmed(keep_last_n, transforms):
 _MODES = {
     "global": {1: [RollingMean(4, global_=True)]},
     "static_key": {1: [RollingMean(4, bucket_by=["brand"])]},
-    "dynamic_key": {
-        1: [RollingMean(3, min_samples=1, bucket_by=["promo"])]
-    },
+    "dynamic_key": {1: [RollingMean(3, min_samples=1, bucket_by=["promo"])]},
     "static_dynamic_key": {
         1: [RollingMean(3, min_samples=1, bucket_by=["brand", "promo"])]
     },
