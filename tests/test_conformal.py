@@ -442,3 +442,22 @@ def test_cross_validation_numpy_h_defaults_intervals():
     assert res["LinearRegression-lo-80"].notna().all()
     fitted = fcst.fit(df, fitted=True).forecast_fitted_values(level=[80.0])
     assert "LinearRegression-lo-80" in fitted.columns
+
+
+def test_custom_method_read_only_bounds():
+    from mlforecast.utils import generate_daily_series
+    from sklearn.linear_model import LinearRegression
+
+    class Custom:
+        name = "custom"
+
+        def bounds(self, mean, residuals, quantiles):  # noqa: ARG002
+            return np.broadcast_to(mean, (len(quantiles),) + mean.shape)
+
+    df = generate_daily_series(3, min_length=60, max_length=60)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
+    fcst.fit(df, prediction_intervals=PredictionIntervals(h=3, method=Custom()))
+    preds = fcst.predict(3, level=[80])
+    np.testing.assert_allclose(
+        preds["LinearRegression-lo-80"], preds["LinearRegression"]
+    )

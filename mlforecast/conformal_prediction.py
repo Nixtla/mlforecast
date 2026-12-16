@@ -249,16 +249,6 @@ def _offsets(
     return method.bounds(zero, residuals, quantiles)
 
 
-def _add_mean(offsets: np.ndarray, mean: np.ndarray) -> np.ndarray:
-    """offsets + mean, in place when the result has the shape and dtype of `offsets`."""
-    if offsets.shape == np.broadcast_shapes(
-        offsets.shape, mean.shape
-    ) and offsets.dtype == np.result_type(offsets, mean):
-        offsets += mean
-        return offsets
-    return offsets + mean
-
-
 def _assign_bounds(
     fcst_df: DFType,
     model: str,

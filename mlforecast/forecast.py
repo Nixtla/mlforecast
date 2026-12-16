@@ -65,7 +65,6 @@ from .conformal_prediction import (
     TransferState,
     _SignedSplit,
     _assign_bounds,
-    _add_mean,
     _offsets,
     _floor_series_scales,
     _residuals_by_series,
@@ -1859,7 +1858,7 @@ class MLForecast:
             mean = forecasts[model].to_numpy().reshape(len(ids), n_steps)
             if scales is not None:
                 offsets = offsets * scales
-            bounds = _add_mean(offsets, mean)
+            bounds = offsets + mean
             forecasts = _assign_bounds(forecasts, model, level, bounds)
         return forecasts
 
@@ -1893,7 +1892,7 @@ class MLForecast:
                 residuals = residuals[idxs]
             mean = forecasts[model].to_numpy().reshape(len(ids), n_steps)
             offsets = _offsets(calibration.method, residuals, quantiles, n_steps)
-            bounds = _add_mean(offsets, mean)
+            bounds = offsets + mean
             forecasts = _assign_bounds(forecasts, model, level, bounds)
         return forecasts
 

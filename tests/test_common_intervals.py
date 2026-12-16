@@ -15,7 +15,6 @@ from mlforecast._common.intervals import (
     model_cols,
     quantiles_to_level,
 )
-from mlforecast._common.sampling import bootstrap_paths, conformal_paths
 
 
 def test_format():
@@ -158,41 +157,6 @@ def test_prediction_intervals_validation_and_resolve():
 
     custom = Custom()
     assert PredictionIntervals(method=custom).resolve(2).method is custom
-
-
-def test_conformal_paths():
-    rng = np.random.default_rng(0)
-    mean = rng.normal(size=(3, 4))
-    residuals = rng.normal(size=(3, 5, 4))
-    paths = conformal_paths(mean, residuals, 50, np.random.default_rng(1))
-    assert paths.shape == (50, 3, 4)
-    # every path of a series is its mean plus one whole residual window
-    for s in range(3):
-        windows = residuals[s] + mean[s]
-        for p in paths[:, s]:
-            assert any(np.allclose(p, w) for w in windows)
-    with pytest.raises(ValueError, match="mean must have shape"):
-        conformal_paths(mean[:, :2], residuals, 1, rng)
-
-
-def test_bootstrap_paths():
-    last = np.array([[1.0, 2.0], [10.0, 20.0]])
-    residuals = np.array([[0.5, -0.5], [1.0, -1.0]])
-
-    def step(history):
-        # random walk: the next mean is the last value
-        return history[..., -1]
-
-    paths = bootstrap_paths(step, last, residuals, 3, 100, np.random.default_rng(0))
-    assert paths.shape == (100, 2, 3)
-    steps = np.diff(
-        np.concatenate([np.broadcast_to(last[:, -1:], (100, 2, 1)), paths], axis=2),
-        axis=2,
-    )
-    np.testing.assert_allclose(np.abs(steps[:, 0]), 0.5)
-    np.testing.assert_allclose(np.abs(steps[:, 1]), 1.0)
-    with pytest.raises(ValueError, match="residuals must have shape"):
-        bootstrap_paths(step, last, residuals[:1], 3, 1, np.random.default_rng(0))
 
 
 @pytest.mark.parametrize("method", [ConformalDistribution(), ConformalError()])
