@@ -123,6 +123,11 @@ class Differences(_BaseGroupedArrayTargetTransform):
 
     def __init__(self, differences: Iterable[int]):
         self.differences = list(differences)
+        if not self.differences:
+            raise ValueError(
+                "differences must not be empty; provide at least one lag, "
+                "e.g. Differences([1])."
+            )
 
     def _clone(self) -> "Differences":
         out = _bare_instance(self)
