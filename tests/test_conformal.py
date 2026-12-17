@@ -7,7 +7,7 @@ import polars as pl
 import pytest
 
 from mlforecast import MLForecast
-from mlforecast.forecast import _get_conformal_method
+from mlforecast._common.intervals import interval_quantiles, model_cols
 from mlforecast.lag_transforms import ExponentiallyWeightedMean
 from mlforecast.target_transforms import Differences
 from mlforecast.utils import (
@@ -74,16 +74,6 @@ def predictions_w_intervals(fcst_with_intervals):
 
 
 # ---------------------------------------------------------------------------
-# Conformal method validation
-# ---------------------------------------------------------------------------
-
-
-def test_conformal_method():
-    with pytest.raises(ValueError):
-        _get_conformal_method("my_method")
-
-
-# ---------------------------------------------------------------------------
 # Prediction interval integration tests
 # ---------------------------------------------------------------------------
 
@@ -118,15 +108,6 @@ def test_recover_point_forecasts(predictions, predictions_w_intervals):
     """Test we can recover point forecasts from interval predictions."""
     pd.testing.assert_frame_equal(
         predictions, predictions_w_intervals[predictions.columns]
-    )
-
-
-def test_recover_mean_forecasts_level_zero(predictions, fcst_with_intervals):
-    """Test we can recover mean forecasts with level 0."""
-    level_zero_preds = fcst_with_intervals.predict(48, level=[0])
-    np.testing.assert_allclose(
-        predictions["LGBMRegressor"].values,
-        level_zero_preds["LGBMRegressor-lo-0"].values,
     )
 
 
@@ -227,41 +208,6 @@ def test_series_scales_polars():
     scales_pd = _series_scales(df_pd, "mad")
     scales_pl = _series_scales(df_pl, "mad")
     assert abs(scales_pd["s1"] - scales_pl["s1"]) < 1e-10
-
-
-def test_apply_scale_alignment_normalizes_by_source_scale():
-    """_apply_scale_alignment divides each source residual by its series' σ_src."""
-    from mlforecast.conformal_prediction import _apply_scale_alignment
-
-    cs_df = pd.DataFrame(
-        {
-            "unique_id": ["s1", "s1", "s2", "s2"],
-            "LGBMRegressor": [1.0, 2.0, 3.0, 4.0],
-        }
-    )
-    source_scales = {"s1": 2.0, "s2": 4.0}
-    result = _apply_scale_alignment(
-        cs_df, ["LGBMRegressor"], "unique_id", source_scales
-    )
-    expected_s1 = np.array([1.0, 2.0]) / 2.0  # divided by σ_src_s1
-    expected_s2 = np.array([3.0, 4.0]) / 4.0  # divided by σ_src_s2
-    np.testing.assert_allclose(result["LGBMRegressor"].to_numpy()[:2], expected_s1)
-    np.testing.assert_allclose(result["LGBMRegressor"].to_numpy()[2:], expected_s2)
-
-
-def test_apply_scale_alignment_no_mutation():
-    """_apply_scale_alignment does not mutate its input cs_df."""
-    from mlforecast.conformal_prediction import _apply_scale_alignment
-
-    cs_df = pd.DataFrame(
-        {
-            "unique_id": ["s1"] * 4,
-            "LGBMRegressor": [1.0, 2.0, 3.0, 4.0],
-        }
-    )
-    original_vals = cs_df["LGBMRegressor"].to_numpy().copy()
-    _apply_scale_alignment(cs_df, ["LGBMRegressor"], "unique_id", {"s1": 1.0})
-    np.testing.assert_array_equal(cs_df["LGBMRegressor"].to_numpy(), original_vals)
 
 
 def test_scale_aligned_source_scales_stored(scale_aligned_setup):
@@ -429,3 +375,113 @@ def test_robust_ratio_fallback_constant_warns():
     with pytest.warns(UserWarning, match="Both IQR"):
         result = _robust_scale_ratio(src, tgt)
     assert result == 1.0
+
+
+def test_level_zero_recovers_mean(predictions, fcst_with_intervals):
+    preds = fcst_with_intervals.predict(48, level=[0, 80.0])
+    for col in ("LGBMRegressor-lo-0", "LGBMRegressor-hi-0"):
+        np.testing.assert_allclose(
+            preds[col].values, predictions["LGBMRegressor"].values
+        )
+    assert "LGBMRegressor-lo-80" in preds.columns
+
+
+def test_sparse_horizons_with_intervals_raise():
+    from mlforecast.utils import generate_daily_series
+    from sklearn.linear_model import LinearRegression
+
+    df = generate_daily_series(3, min_length=60, max_length=60)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
+    with pytest.raises(ValueError, match="Use `max_horizon`"):
+        fcst.fit(df, horizons=[1, 3], prediction_intervals=PredictionIntervals(h=3))
+    with pytest.raises(ValueError, match="h <= 3"):
+        fcst.fit(df, max_horizon=3, prediction_intervals=PredictionIntervals(h=5))
+    # one-step calibration gives constant-width intervals at the trained horizons
+    fcst.fit(df, horizons=[1, 3], prediction_intervals=PredictionIntervals(h=1))
+    preds = fcst.predict(3, level=[80])
+    assert len(preds) == 6
+    widths = (preds["LinearRegression-hi-80"] - preds["LinearRegression"]).to_numpy()
+    np.testing.assert_allclose(widths[0::2], widths[1::2])
+
+
+@pytest.mark.parametrize("method", ["conformal_distribution", "conformal_error"])
+def test_one_step_calibration_matches_broadcast_residuals(method):
+    from mlforecast.utils import generate_daily_series
+    from sklearn.linear_model import LinearRegression
+
+    df = generate_daily_series(4, min_length=60, max_length=60)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
+    fcst.fit(
+        df, prediction_intervals=PredictionIntervals(n_windows=3, h=1, method=method)
+    )
+    level = [0, 80, 95]
+    preds = fcst.predict(5, level=level)
+    cal = fcst._calibration_
+    mean = preds["LinearRegression"].to_numpy().reshape(4, 5)
+    residuals = np.broadcast_to(cal.residuals["LinearRegression"], (4, 3, 5))
+    expected = cal.method.bounds(mean, residuals, interval_quantiles(level))
+    cols = model_cols("LinearRegression", level=level)[1:]
+    np.testing.assert_allclose(
+        preds[cols].to_numpy().T, expected.reshape(len(cols), -1)
+    )
+
+
+def test_cross_validation_numpy_h_defaults_intervals():
+    from mlforecast.utils import generate_daily_series
+    from sklearn.linear_model import LinearRegression
+
+    df = generate_daily_series(3, min_length=60, max_length=60)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
+    res = fcst.cross_validation(
+        df,
+        n_windows=2,
+        h=np.int64(3),
+        prediction_intervals=PredictionIntervals(),
+        level=[80.0],
+    )
+    assert res["LinearRegression-lo-80"].notna().all()
+    fitted = fcst.fit(df, fitted=True).forecast_fitted_values(level=[80.0])
+    assert "LinearRegression-lo-80" in fitted.columns
+
+
+def test_custom_method_read_only_bounds():
+    from mlforecast.utils import generate_daily_series
+    from sklearn.linear_model import LinearRegression
+
+    class Custom:
+        name = "custom"
+
+        def bounds(self, mean, residuals, quantiles):  # noqa: ARG002
+            return np.broadcast_to(mean, (len(quantiles),) + mean.shape)
+
+    df = generate_daily_series(3, min_length=60, max_length=60)
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
+    fcst.fit(df, prediction_intervals=PredictionIntervals(h=3, method=Custom()))
+    preds = fcst.predict(3, level=[80])
+    np.testing.assert_allclose(
+        preds["LinearRegression-lo-80"], preds["LinearRegression"]
+    )
+
+
+def test_intervals_for_subset_of_series_match_full_predict():
+    from mlforecast.utils import generate_daily_series
+    from sklearn.linear_model import LinearRegression
+
+    series = generate_daily_series(5, min_length=60, max_length=80)
+    # different scales give each series a different interval width
+    series["y"] = series["y"] * series["unique_id"].cat.codes.add(1).pow(2)
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 7])
+    fcst.fit(series, prediction_intervals=PredictionIntervals(n_windows=3, h=3))
+    level = [80, 95]
+    full = fcst.predict(3, level=level).set_index(["unique_id", "ds"])
+    # a subset, so the residuals are gathered by position
+    ids = ["id_3", "id_0"]
+    subset = fcst.predict(3, level=level, ids=ids).set_index(["unique_id", "ds"])
+    assert set(subset.index.get_level_values(0)) == set(ids)
+    np.testing.assert_allclose(subset.to_numpy(), full.loc[subset.index].to_numpy())
+    width = (
+        (subset["LinearRegression-hi-95"] - subset["LinearRegression-lo-95"])
+        .groupby(level=0, observed=True)
+        .mean()
+    )
+    assert not np.isclose(width["id_0"], width["id_3"])

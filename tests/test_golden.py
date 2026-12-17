@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 import polars as pl
 import pytest
 from polars.testing import assert_frame_equal as pl_assert_frame_equal
@@ -154,17 +155,38 @@ SCENARIOS = {
 }
 
 
+# the conformal intervals of predict and cross_validation use the finite-sample
+# conformal quantile since 2.0, so they're compared to the files in golden/v2
+CONFORMAL = {"predict", "cv"}
+
+
+def _assert_matches(result, path, drop=(), update=UPDATE):
+    if isinstance(result, pl.DataFrame):
+        if update:
+            result.write_parquet(path)
+        pl_assert_frame_equal(
+            result.drop(drop), pl.read_parquet(path).drop(drop), rtol=1e-6
+        )
+    else:
+        if update:
+            result.to_parquet(path, index=False)
+        expected = pd.read_parquet(path)
+        pd.testing.assert_frame_equal(
+            result.drop(columns=list(drop)),
+            expected.drop(columns=list(drop)),
+            rtol=1e-6,
+        )
+
+
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_golden(scenario):
     outputs = SCENARIOS[scenario]()
     for name, result in outputs.items():
         path = GOLDEN_DIR / f"{scenario}_{name}.parquet"
-        if isinstance(result, pl.DataFrame):
-            if UPDATE:
-                result.write_parquet(path)
-            pl_assert_frame_equal(result, pl.read_parquet(path), rtol=1e-6)
-        else:
-            if UPDATE:
-                result.to_parquet(path, index=False)
-            expected = pd.read_parquet(path)
-            pd.testing.assert_frame_equal(result, expected, rtol=1e-6)
+        if name not in CONFORMAL:
+            _assert_matches(result, path)
+            continue
+        intervals = [c for c in result.columns if "-lo-" in c or "-hi-" in c]
+        assert intervals == [c for c in pq.read_schema(path).names if c in intervals]
+        _assert_matches(result, GOLDEN_DIR / "v2" / path.name)
+        _assert_matches(result, path, drop=intervals, update=False)

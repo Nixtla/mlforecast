@@ -41,25 +41,11 @@ def test_step_size_validation(method):
     assert method(step_size=2).step_size == 2
 
 
-def test_compute_conformity_scores_signed():
-    from mlforecast.conformal_prediction import compute_conformity_scores
+def test_signed_residuals():
+    from mlforecast.conformal_prediction import _signed_residuals
 
-    cv = pd.DataFrame(
-        {
-            "unique_id": ["a", "a"],
-            "ds": [1, 2],
-            "cutoff": [0, 0],
-            "y": [3.0, 5.0],
-            "m": [1.0, 7.0],
-        }
-    )
-    # unsigned: |y - pred|
-    unsigned = compute_conformity_scores(cv.copy(), ["m"], "y")
-    assert list(unsigned["m"]) == [2.0, 2.0]
-
-    # signed: y - pred (target - model)
-    signed = compute_conformity_scores(cv.copy(), ["m"], "y", signed=True)
-    assert list(signed["m"]) == [2.0, -2.0]
+    cv = pd.DataFrame({"y": [3.0, 5.0], "m": [1.0, 7.0]})
+    np.testing.assert_array_equal(_signed_residuals(cv, ["m"], "y")["m"], [2.0, -2.0])
 
 
 @pytest.fixture(scope="module")
@@ -454,82 +440,31 @@ def test_point_forecasts_invariant_across_transfer_methods():
 
 
 # ---------------------------------------------------------------------------
-# Task 3: _add_transfer_intervals
+# Task 3: pooled transfer offsets
 # ---------------------------------------------------------------------------
-def test_add_transfer_intervals_shape_and_nesting():
-    import pandas as pd
-    from mlforecast.conformal_prediction import _add_transfer_intervals
+def test_pooled_offsets_shape_and_nesting():
+    from mlforecast._common.intervals import interval_quantiles
+    from mlforecast.conformal_prediction import _SignedSplit, _offsets
 
-    n_series, horizon = 3, 2
-    n_cal = 5  # windows * series (pooled)
     rng = np.random.default_rng(0)
-    scores = rng.normal(0, 1, size=n_cal * horizon)  # signed residuals
+    residuals = rng.normal(0, 1, size=(1, 5, 1))  # pooled signed residuals, cs_h=1
+    offsets = _offsets(_SignedSplit(), residuals, interval_quantiles([80, 90]), 2)
+    # lo-90, lo-80, hi-80, hi-90; one-step residuals give one offset per bound
+    assert offsets.shape == (4, 1, 1)
+    assert (np.diff(offsets, axis=0) >= 0).all()
 
-    cs_df = pd.DataFrame({"m": scores})
-    fcst_df = pd.DataFrame(
-        {
-            "unique_id": np.repeat(["a", "b", "c"], horizon),
-            "ds": list(range(horizon)) * n_series,
-            "m": rng.normal(5, 1, n_series * horizon),
-        }
+
+def test_pooled_offsets_bias_warning():
+    from mlforecast._common.intervals import interval_quantiles
+    from mlforecast.conformal_prediction import _SignedSplit, _offsets, _warn_biased
+
+    # All-negative residuals → interval entirely below point forecast
+    residuals = np.array([-5.0, -4.0, -6.0, -5.5, -4.5, -6.5, -5.0, -4.8]).reshape(
+        1, -1, 1
     )
-
-    result = _add_transfer_intervals(
-        fcst_df,
-        cs_df,
-        model_names=["m"],
-        level=[80, 90],
-        horizon=horizon,
-        cs_h=1,
-        method="signed",
-    )
-
-    # Columns present
-    for lv in [80, 90]:
-        assert f"m-lo-{lv}" in result.columns
-        assert f"m-hi-{lv}" in result.columns
-
-    # lo <= hi for all rows
-    for lv in [80, 90]:
-        assert (result[f"m-lo-{lv}"] <= result[f"m-hi-{lv}"]).all()
-
-    # Nesting: lo-90 <= lo-80 <= hi-80 <= hi-90
-    assert (result["m-lo-90"] <= result["m-lo-80"]).all()
-    assert (result["m-lo-80"] <= result["m-hi-80"]).all()
-    assert (result["m-hi-80"] <= result["m-hi-90"]).all()
-
-
-def test_add_transfer_intervals_bias_warning():
-    import pandas as pd
-    import warnings as _warnings
-    from mlforecast.conformal_prediction import _add_transfer_intervals
-
-    horizon = 2
-    # All-negative scores → interval entirely below point forecast
-    cs_df = pd.DataFrame({"m": [-5.0, -4.0, -6.0, -5.5, -4.5, -6.5, -5.0, -4.8]})
-    fcst_df = pd.DataFrame(
-        {
-            "unique_id": ["a", "a"],
-            "ds": [1, 2],
-            "m": [10.0, 10.0],
-        }
-    )
-
-    with _warnings.catch_warnings(record=True) as caught:
-        _warnings.simplefilter("always")
-        _add_transfer_intervals(
-            fcst_df,
-            cs_df,
-            model_names=["m"],
-            level=[90],
-            horizon=horizon,
-            cs_h=1,
-            method="signed",
-        )
-
-    assert any("over-predicts" in str(w.message) for w in caught), (
-        "Expected a bias warning when q_hi < 0 (interval below point forecast)"
-    )
+    offsets = _offsets(_SignedSplit(), residuals, interval_quantiles([90]), 2)
+    with pytest.warns(UserWarning, match="over-predicts"):
+        _warn_biased(offsets[:, 0], [90, 90.0])
 
 
 # ---------------------------------------------------------------------------
@@ -878,7 +813,7 @@ def test_recalibration_bias_warning_points_at_caller():
     fcst, tgt = _transfer_setup()
     transferred = fcst.transfer(tgt.assign(y=tgt["y"] * 100), Recalibration())
     with pytest.warns(UserWarning, match="under-predicts") as record:
-        transferred.predict(3, level=[80])
+        transferred.predict(3, level=[50])
     assert any(w.filename == __file__ for w in record if "predicts" in str(w.message))
 
 
@@ -1038,7 +973,7 @@ def test_cross_validation_refit_false_one_step_warning():
             h=3,
             refit=False,
             level=[80],
-            prediction_intervals=PredictionIntervals(),
+            prediction_intervals=PredictionIntervals(h=1),
         )
     messages = [str(w.message) for w in record if "1-step" in str(w.message)]
     assert len(messages) == 1
@@ -1073,7 +1008,7 @@ def test_load_older_layout_raises(tmp_path):
     with open(tmp_path / "intervals.pkl", "wb") as f:
         cloudpickle.dump(
             {
-                "scores": fcst._calibration_.scores,
+                "scores": fcst._calibration_.residuals,
                 "settings": fcst.prediction_intervals,
             },
             f,
