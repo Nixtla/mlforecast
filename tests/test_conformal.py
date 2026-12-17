@@ -461,3 +461,27 @@ def test_custom_method_read_only_bounds():
     np.testing.assert_allclose(
         preds["LinearRegression-lo-80"], preds["LinearRegression"]
     )
+
+
+def test_intervals_for_subset_of_series_match_full_predict():
+    from mlforecast.utils import generate_daily_series
+    from sklearn.linear_model import LinearRegression
+
+    series = generate_daily_series(5, min_length=60, max_length=80)
+    # different scales give each series a different interval width
+    series["y"] = series["y"] * series["unique_id"].cat.codes.add(1).pow(2)
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 7])
+    fcst.fit(series, prediction_intervals=PredictionIntervals(n_windows=3, h=3))
+    level = [80, 95]
+    full = fcst.predict(3, level=level).set_index(["unique_id", "ds"])
+    # a subset, so the residuals are gathered by position
+    ids = ["id_3", "id_0"]
+    subset = fcst.predict(3, level=level, ids=ids).set_index(["unique_id", "ds"])
+    assert set(subset.index.get_level_values(0)) == set(ids)
+    np.testing.assert_allclose(subset.to_numpy(), full.loc[subset.index].to_numpy())
+    width = (
+        (subset["LinearRegression-hi-95"] - subset["LinearRegression-lo-95"])
+        .groupby(level=0, observed=True)
+        .mean()
+    )
+    assert not np.isclose(width["id_0"], width["id_3"])
