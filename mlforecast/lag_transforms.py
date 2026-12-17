@@ -699,6 +699,10 @@ class ExponentiallyWeightedMean(_BaseLagTransform):
         bucket_by: Optional[Sequence[str]] = None,
         time_agg: str = "mean",
     ):
+        if not 0 < alpha <= 1:
+            raise ValueError(
+                f"alpha must be greater than 0 and at most 1; got {alpha}."
+            )
         self.alpha = alpha
         self._init_pooled_scope(global_, bucket_by, time_agg, allow_none=False)
 
