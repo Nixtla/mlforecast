@@ -743,8 +743,28 @@ class Offset(_BaseLagTransform):
                 "at least 1."
             )
         self.tfm = copy.deepcopy(self.tfm)._set_core_tfm(lag + self.n)
-        self._core_tfm = self.tfm._core_tfm
         return self
+
+    @property
+    def _core_tfm(self):
+        return self.tfm._core_tfm
+
+    def transform(self, ga: CoreGroupedArray) -> np.ndarray:
+        return self.tfm.transform(ga)
+
+    def update(self, ga: CoreGroupedArray) -> np.ndarray:
+        return self.tfm.update(ga)
+
+    def take(self, idxs: np.ndarray) -> "Offset":
+        return Offset(self.tfm.take(idxs), self.n)
+
+    @staticmethod
+    def stack(transforms: Sequence["Offset"]) -> "Offset":
+        inner = transforms[0].tfm.stack([tfm.tfm for tfm in transforms])
+        return Offset(inner, transforms[0].n)
+
+    def _stateful_core_tfms(self) -> List[Any]:
+        return self.tfm._stateful_core_tfms()
 
     def _get_configured_lag(self) -> int:
         return self.tfm._get_configured_lag() - self.n
