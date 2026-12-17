@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - main
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, edited]
 
 permissions:
@@ -12,7 +12,12 @@ permissions:
 
 jobs:
   autolabel:
-    if: github.event_name == 'pull_request_target'
+    # fork PRs get a read-only token, so they can't be labeled, and action bumps
+    # would run the new action with a write token before review
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && !startsWith(github.head_ref, 'dependabot/github_actions/')
     permissions:
       pull-requests: write
     runs-on: ubuntu-latest
