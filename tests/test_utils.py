@@ -102,3 +102,19 @@ def test_resolve_num_threads_negative_raises():
         ValueError, match="num_threads must be -1 or a positive integer"
     ):
         _resolve_num_threads(-2)
+
+
+def test_generate_prices_for_series_dst_transitions():
+    """Regression test for DST transitions in timezone-aware daily series.
+
+    See issue #779.
+    """
+    import pandas as pd
+
+    for start, count in [("2026-03-06", 5), ("2026-10-29", 3)]:
+        dates = pd.date_range(start, periods=count, freq="D", tz="America/New_York")
+        series = pd.DataFrame({"unique_id": "a", "ds": dates, "y": range(count)})
+        prices = generate_prices_for_series(series, horizon=7)
+        assert len(prices) == count + 7
+        assert prices["ds"].dt.tz is not None
+        # Ensure we have the expected number of calendar days
