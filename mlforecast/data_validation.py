@@ -7,9 +7,10 @@ __all__ = [
 
 
 import reprlib
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 import narwhals as nw
+import numpy as np
 import pandas as pd
 from utilsforecast.compat import DFType
 from utilsforecast.processing import is_none, offset_times
@@ -88,6 +89,85 @@ def validate_update_start_dates(
     return (False, bad_native)
 
 
+# copy of utilsforecast.processing._sorted_run_starts (unreleased as of 0.2.17)
+def _sorted_run_starts(
+    id_changed: np.ndarray, times: np.ndarray
+) -> Optional[np.ndarray]:
+    starts = np.flatnonzero(np.append(True, id_changed))
+    if 2 * starts.size > times.size:
+        return None
+    if not ((times[1:] > times[:-1]) | id_changed).all():
+        return None
+    return starts
+
+
+def _sorted_pandas_continuity(
+    df: pd.DataFrame,
+    id_col: str,
+    time_col: str,
+    freq: Union[str, int],
+) -> Optional[Tuple[bool, pd.DataFrame]]:
+    """`validate_continuity` for a pandas frame already sorted by id and time.
+
+    One linear pass instead of a group_by with ``n_unique``. Returns None when the
+    rows aren't sorted, have duplicate times or null ids, or the dtypes aren't
+    handled, to use the general path.
+    """
+    ids = df[id_col]
+    times = df[time_col]
+    if pd.api.types.is_datetime64_any_dtype(times):
+        if isinstance(freq, int):
+            return None
+        t = times.array.asi8
+        unit = times.dt.unit
+    elif pd.api.types.is_integer_dtype(times) and isinstance(freq, int):
+        t = times.to_numpy()
+        unit = None
+    else:
+        return None
+    if isinstance(ids.dtype, pd.CategoricalDtype):
+        id_vals = ids.cat.codes.to_numpy()
+    else:
+        id_vals = ids.to_numpy()
+    try:
+        # comparing object arrays is slow, so reject shuffled frames on a prefix first
+        head = id_vals[:1000]
+        head_changed = np.asarray(head[1:] != head[:-1], dtype=bool)
+        if _sorted_run_starts(head_changed, t[:1000]) is None:
+            return None
+        id_changed = np.asarray(id_vals[1:] != id_vals[:-1], dtype=bool)
+    except TypeError:  # pd.NA has no truth value
+        return None
+    starts = _sorted_run_starts(id_changed, t)
+    if starts is None:
+        return None
+    # NaN != NaN, so a null id can only show up as a run id
+    run_ids = id_vals[starts]
+    if not pd.Index(run_ids).is_unique:
+        return None
+    if isinstance(ids.dtype, pd.CategoricalDtype):
+        if (run_ids < 0).any():
+            return None
+    elif pd.isna(run_ids).any():
+        return None
+    ends = np.append(starts[1:], t.size) - 1
+    n_steps = ends - starts
+    if unit is None:
+        ok = t[starts] + n_steps * freq == t[ends]
+    else:
+        offset = pd.tseries.frequencies.to_offset(freq)
+        if isinstance(offset, pd.offsets.Tick):
+            nanos = np.timedelta64(pd.Timedelta(offset))
+            step_size = nanos.astype(f"m8[{unit}]").astype(np.int64)
+            ok = t[starts] + n_steps * step_size == t[ends]
+        else:
+            first = times.iloc[starts].reset_index(drop=True)
+            last = times.iloc[ends].reset_index(drop=True)
+            ok = (offset_times(first, offset, n_steps) == last).to_numpy()
+    bad_df = ids.iloc[starts[~ok]].reset_index(drop=True).to_frame()
+    return not ok.all(), bad_df
+
+
 def validate_continuity(
     df: DFType,
     id_col: str,
@@ -116,6 +196,11 @@ def validate_continuity(
     """
     if df.shape[0] == 0:
         return (False, df[[id_col]].head(0))
+
+    if isinstance(df, pd.DataFrame):
+        fast = _sorted_pandas_continuity(df, id_col, time_col, freq)
+        if fast is not None:
+            return fast
 
     nw_df = nw.from_native(df, eager_only=True)
 
