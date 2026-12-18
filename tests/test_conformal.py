@@ -392,10 +392,12 @@ def test_sparse_horizons_with_intervals_raise():
 
     df = generate_daily_series(3, min_length=60, max_length=60)
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1, 2])
-    with pytest.raises(ValueError, match="Use `max_horizon`"):
+    with pytest.raises(ValueError, match="or pass `PredictionIntervals.*h <= 1"):
         fcst.fit(df, horizons=[1, 3], prediction_intervals=PredictionIntervals(h=3))
     with pytest.raises(ValueError, match="h <= 3"):
-        fcst.fit(df, max_horizon=3, prediction_intervals=PredictionIntervals(h=5))
+        fcst.fit(df, horizons=3, prediction_intervals=PredictionIntervals(h=5))
+    with pytest.raises(ValueError, match=r"`h`\. Pass an int as `horizons`\.$"):
+        fcst.fit(df, horizons=[2, 3], prediction_intervals=PredictionIntervals(h=1))
     # one-step calibration gives constant-width intervals at the trained horizons
     fcst.fit(df, horizons=[1, 3], prediction_intervals=PredictionIntervals(h=1))
     preds = fcst.predict(3, level=[80])

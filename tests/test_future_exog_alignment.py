@@ -53,7 +53,7 @@ def _check_alignment(
     train, future = _frames(engine, train_categories, future_categories, feature)
     original = future.copy(deep=True) if engine == "pandas" else future.clone()
     fcst = MLForecast(models={"lr": LinearRegression()}, freq=1, lags=[])
-    fit_kwargs = {"max_horizon": 3} if mode == "direct" else {}
+    fit_kwargs = {"horizons": 3} if mode == "direct" else {}
     if mode == "sparse":
         fit_kwargs = {"horizons": [1, 3]}
     fcst.fit(train, static_features=["constant"], **fit_kwargs)

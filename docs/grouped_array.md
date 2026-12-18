@@ -53,9 +53,9 @@ np.testing.assert_allclose(subset[1].data, ga2[2].data)
 ```
 
 ```python
-# The groups are [0, 1], [2, ..., 9]. expand_target(2) should take rolling pairs of them and fill with nans when there aren't enough
+# The groups are [0, 1], [2, ..., 9]. expand_target([1, 2]) should take rolling pairs of them and fill with nans when there aren't enough
 np.testing.assert_equal(
-    ga.expand_target(2),
+    ga.expand_target([1, 2]),
     np.array([
         [0, 1],
         [1, np.nan],

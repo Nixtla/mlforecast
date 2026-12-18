@@ -342,6 +342,7 @@ class DistributedMLForecast:
     def preprocess(
         self,
         df: fugue.AnyDataFrame,
+        *,
         id_col: str = "unique_id",
         time_col: str = "ds",
         target_col: str = "y",
@@ -473,6 +474,7 @@ class DistributedMLForecast:
     def fit(
         self,
         df: fugue.AnyDataFrame,
+        *,
         id_col: str = "unique_id",
         time_col: str = "ds",
         target_col: str = "y",
@@ -754,6 +756,7 @@ class DistributedMLForecast:
         df: fugue.AnyDataFrame,
         n_windows: int,
         h: int,
+        *,
         id_col: str = "unique_id",
         time_col: str = "ds",
         target_col: str = "y",

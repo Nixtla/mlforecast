@@ -2,7 +2,7 @@ __all__ = ["GroupedArray"]
 
 
 import concurrent.futures
-from typing import Any, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from coreforecast.grouped_array import GroupedArray as CoreGroupedArray
@@ -204,18 +204,22 @@ class GroupedArray:
             results.update(self.apply_transforms(py_tfms, updates_only))
         return results
 
-    def expand_target(self, max_horizon: int) -> np.ndarray:
+    def expand_target(self, horizons: Sequence[int]) -> np.ndarray:
+        """Column j holds the value `horizons[j] - 1` steps ahead in the same group."""
         n = self.data.size
-        out = np.full_like(self.data, np.nan, shape=(n, max_horizon), order="F")
+        out = np.full_like(self.data, np.nan, shape=(n, len(horizons)), order="F")
         # elements from each position to the end of its group, i.e. the horizons it can fill
         remaining = np.repeat(self.indptr[1:], np.diff(self.indptr)) - np.arange(
             n, dtype=self.indptr.dtype
         )
-        for j in range(min(max_horizon, n)):
+        for j, h in enumerate(horizons):
+            shift = h - 1
+            if shift >= n:
+                break
             # shifting the whole array leaks values across groups, the mask restores them
             col = out[:, j]
-            col[: n - j] = self.data[j:]
-            col[remaining <= j] = np.nan
+            col[: n - shift] = self.data[shift:]
+            col[remaining <= shift] = np.nan
         return out
 
     def take_from_groups(self, idx: Union[int, slice]) -> "GroupedArray":

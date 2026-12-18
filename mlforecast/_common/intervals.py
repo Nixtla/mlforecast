@@ -195,7 +195,7 @@ class PredictionIntervals:
 
     Args:
         n_windows (int): Number of cross validation windows used to compute the conformity scores, at least 2. Defaults to 2.
-        h (int, optional): Forecast horizon of each cross validation window. Defaults to None, the horizon known when fitting: the `h` of cross validation, or `max_horizon`/the largest of `horizons` for direct models.
+        h (int, optional): Forecast horizon of each cross validation window. Defaults to None, the horizon known when fitting: the `h` of cross validation, or the largest of `horizons` for direct models.
         step_size (int, optional): Step size between the cross validation windows. Defaults to None (equal to `h`).
         method (str or conformal method): ``'conformal_distribution'``, ``'conformal_error'``, or any object with a `name` and a `bounds(mean, residuals, quantiles)` method. Defaults to 'conformal_distribution'.
     """
