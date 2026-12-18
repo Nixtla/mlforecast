@@ -1341,7 +1341,11 @@ class TimeSeries:
                 # a polars frame with no columns has no rows
                 if date_features or not keep_cols:
                     keep_cols.append(self.time_col)
-                if dropna and has_callable_date_features and self.id_col not in keep_cols:
+                if (
+                    dropna
+                    and has_callable_date_features
+                    and self.id_col not in keep_cols
+                ):
                     keep_cols.append(self.id_col)
                 df = df[keep_cols]
 
@@ -1444,7 +1448,9 @@ class TimeSeries:
             if date_nulls.any():
                 target = target[~date_nulls]
                 if build_x:
-                    new_cols = {name: values[~date_nulls] for name, values in new_cols.items()}
+                    new_cols = {
+                        name: values[~date_nulls] for name, values in new_cols.items()
+                    }
                     if row_mask is None:
                         row_mask = ~date_nulls
                     else:

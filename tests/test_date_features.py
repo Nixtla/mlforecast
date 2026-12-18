@@ -163,14 +163,21 @@ def _weekday_with_nulls(dates):
         values = np.asarray(dates.dayofweek, dtype=float)
         values[values == 0] = np.nan
         return values
-    return pl.when(dates.dt.weekday() == 1).then(None).otherwise(
-        dates.dt.weekday().cast(pl.Float64)
+    return (
+        pl.when(dates.dt.weekday() == 1)
+        .then(None)
+        .otherwise(dates.dt.weekday().cast(pl.Float64))
     )
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
-def test_dropna_removes_missing_callable_date_features(engine):
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_dropna_removes_missing_callable_date_features(engine, precomputed):
     series = generate_daily_series(2, min_length=14, max_length=14, seed=0)
+    if precomputed:
+        series["_weekday_with_nulls"] = _weekday_with_nulls(
+            pd.DatetimeIndex(series["ds"])
+        )
     expected = series.loc[
         series.groupby("unique_id", observed=True).cumcount().gt(0)
         & series["ds"].dt.dayofweek.ne(0),
