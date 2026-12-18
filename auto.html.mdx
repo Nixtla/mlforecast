@@ -336,7 +336,7 @@ Type | Description
 <code>[DataFrame](#utilsforecast.compat.DataFrame)</code> | - ``id_col``: series identifier.
 <code>[DataFrame](#utilsforecast.compat.DataFrame)</code> | - ``time_col``: timestamp of the predicted observation.
 <code>[DataFrame](#utilsforecast.compat.DataFrame)</code> | - ``target_col``: actual observed value.
-<code>[DataFrame](#utilsforecast.compat.DataFrame)</code> | - ``h``: number of steps ahead the prediction was made. For recursive models this equals the ``h`` argument. For direct models (``max_horizon``) it reflects the specific horizon step (1-indexed) at which each row was predicted, ranging from 1 to ``max_horizon``.
+<code>[DataFrame](#utilsforecast.compat.DataFrame)</code> | - ``h``: number of steps ahead the prediction was made. For recursive models this equals the ``h`` argument. For direct models (``horizons``) it reflects the specific horizon step (1-indexed) at which each row was predicted, one of the trained horizons.
 <code>[DataFrame](#utilsforecast.compat.DataFrame)</code> | - One column per model with the fitted (in-sample) predictions.
 <code>[DataFrame](#utilsforecast.compat.DataFrame)</code> | - If ``level`` is provided, additional columns with the lower and upper bounds of the prediction intervals for each model and confidence level.
 

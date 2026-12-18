@@ -32,7 +32,7 @@ Name | Type | Description | Default
 #### `MLForecast.fit`
 
 ```python
-fit(df, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, max_horizon=None, horizons=None, horizon_features=None, horizon_feature_templates=None, prediction_intervals=None, fitted=False, as_numpy=False, weight_col=None, models_fit_kwargs=None, validate_data=True, cache_train_df=True, *, non_feature_cols=None)
+fit(df, *, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, horizons=None, horizon_features=None, prediction_intervals=None, fitted=False, as_numpy=False, weight_col=None, models_fit_kwargs=None, validate_data=True, cache_train_df=True, non_feature_cols=None)
 ```
 
 Apply the feature engineering and train the models.
@@ -48,10 +48,8 @@ Name | Type | Description | Default
 `static_features` | <code>list of str</code> | Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features). | <code>None</code>
 `dropna` | <code>[bool](#bool)</code> | Drop rows with missing values produced by the transformations. Defaults to True. | <code>True</code>
 `keep_last_n` | <code>[int](#int)</code> | Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None. | <code>None</code>
-`max_horizon` | <code>[int](#int)</code> | Train this many models, where each model will predict a specific horizon. Defaults to None. | <code>None</code>
-`horizons` | <code>list of int</code> | Train models only for specific horizons (1-indexed). For example, `horizons=[7, 14]` trains models only for steps 7 and 14. Mutually exclusive with max_horizon. Defaults to None. | <code>None</code>
-`horizon_features` | <code>dict of int to list of str</code> | Explicit mapping of 1-indexed horizons to dynamic exogenous columns. Only supported when using `max_horizon` or `horizons`. Defaults to None. | <code>None</code>
-`horizon_feature_templates` | <code>list of str</code> | Template patterns for horizon-specific dynamic exogenous features. Each template must include exactly one '{h}' placeholder (1-indexed), for example: ['feature_h{h}']. Acts as shorthand for `horizon_features` and is only supported when using `max_horizon` or `horizons`. Defaults to None. | <code>None</code>
+`horizons` | <code>int or list of int</code> | Train one model per horizon instead of a recursive model. An int trains models for horizons 1 to `horizons`, a list trains models only for those horizons (1-indexed), e.g. `[7, 14]`. The models are stored in `models_` keyed by horizon. Defaults to None. | <code>None</code>
+`horizon_features` | <code>dict of int to list of str or list of str</code> | Horizon-specific dynamic exogenous features. A dict explicitly maps 1-indexed horizons to columns. A list holds templates with exactly one '{h}' placeholder (1-indexed), e.g. ['feature_h{h}']. Only supported when using `horizons`. Defaults to None. | <code>None</code>
 `prediction_intervals` | <code>[PredictionIntervals](#mlforecast.conformal_prediction.PredictionIntervals)</code> | Configuration to calibrate prediction intervals (Conformal Prediction). Defaults to None. | <code>None</code>
 `fitted` | <code>[bool](#bool)</code> | Save in-sample predictions. Defaults to False. | <code>False</code>
 `as_numpy` | <code>[bool](#bool)</code> | Cast features to numpy array. Defaults to False. | <code>False</code>
@@ -202,7 +200,7 @@ Type | Description
 #### `MLForecast.preprocess`
 
 ```python
-preprocess(df, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, max_horizon=None, horizons=None, horizon_features=None, horizon_feature_templates=None, return_X_y=False, as_numpy=False, weight_col=None, validate_data=True, *, non_feature_cols=None)
+preprocess(df, *, id_col='unique_id', time_col='ds', target_col='y', static_features=None, dropna=True, keep_last_n=None, horizons=None, horizon_features=None, return_X_y=False, as_numpy=False, weight_col=None, validate_data=True, non_feature_cols=None)
 ```
 
 Add the features to `data`.
@@ -218,10 +216,8 @@ Name | Type | Description | Default
 `static_features` | <code>list of str</code> | Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features). | <code>None</code>
 `dropna` | <code>[bool](#bool)</code> | Drop rows with missing values produced by the transformations. Defaults to True. | <code>True</code>
 `keep_last_n` | <code>[int](#int)</code> | Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None. | <code>None</code>
-`max_horizon` | <code>[int](#int)</code> | Train this many models, where each model will predict a specific horizon. Defaults to None. | <code>None</code>
-`horizons` | <code>list of int</code> | Train models only for specific horizons (1-indexed). Mutually exclusive with max_horizon. Defaults to None. | <code>None</code>
-`horizon_features` | <code>dict of int to list of str</code> | Explicit mapping of 1-indexed horizons to dynamic exogenous columns. Only supported when using `max_horizon` or `horizons`. Defaults to None. | <code>None</code>
-`horizon_feature_templates` | <code>list of str</code> | Template patterns for horizon-specific dynamic exogenous features. Each template must include exactly one '{h}' placeholder (1-indexed), for example: ['feature_h{h}']. Acts as shorthand for `horizon_features` and is only supported when using `max_horizon` or `horizons`. Defaults to None. | <code>None</code>
+`horizons` | <code>int or list of int</code> | Build one target per horizon for direct models instead of a single recursive target. An int builds horizons 1 to `horizons`, a list only those horizons (1-indexed), e.g. `[7, 14]`. Defaults to None. | <code>None</code>
+`horizon_features` | <code>dict of int to list of str or list of str</code> | Horizon-specific dynamic exogenous features. A dict explicitly maps 1-indexed horizons to columns. A list holds templates with exactly one '{h}' placeholder (1-indexed), e.g. ['feature_h{h}']. Only supported when using `horizons`. Defaults to None. | <code>None</code>
 `return_X_y` | <code>[bool](#bool)</code> | Return a tuple with the features and the target. If False will return a single dataframe. Defaults to False. | <code>False</code>
 `as_numpy` | <code>[bool](#bool)</code> | Cast features to numpy array. Only works for `return_X_y=True`. Defaults to False. | <code>False</code>
 `weight_col` | <code>[str](#str)</code> | Column that contains the sample weights. Defaults to None. | <code>None</code>
@@ -237,7 +233,7 @@ Type | Description
 #### `MLForecast.history_warmup`
 
 ```python
-history_warmup(df, id_col='unique_id', time_col='ds', target_col='y', static_features=None, keep_last_n=None, weight_col=None, max_horizon=None, horizons=None, horizon_features=None, horizon_feature_templates=None, as_numpy=None, validate_data=True, *, non_feature_cols=None)
+history_warmup(df, *, id_col='unique_id', time_col='ds', target_col='y', static_features=None, keep_last_n=None, weight_col=None, horizons=None, horizon_features=None, as_numpy=None, validate_data=True, non_feature_cols=None)
 ```
 
 Build the internal state from `df` without computing the features.
@@ -266,10 +262,8 @@ Name | Type | Description | Default
 `static_features` | <code>list of str</code> | Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features). | <code>None</code>
 `keep_last_n` | <code>[int](#int)</code> | Keep only these many records from each serie for the forecasting step. Inferred from the transforms when None. Defaults to None. | <code>None</code>
 `weight_col` | <code>[str](#str)</code> | Column that contains the sample weights. Defaults to None. | <code>None</code>
-`max_horizon` | <code>[int](#int)</code> | Horizon the models were trained for when using one model per horizon. Leave None for recursive models; when None, any value from a previous fit is preserved. Defaults to None. | <code>None</code>
-`horizons` | <code>list of int</code> | Specific 1-indexed horizons the models were trained for. Mutually exclusive with max_horizon. Defaults to None. | <code>None</code>
-`horizon_features` | <code>dict of int to list of str</code> | Explicit mapping of 1-indexed horizons to dynamic exogenous columns the models were trained with. When None, any mapping from a previous fit is preserved. Defaults to None. | <code>None</code>
-`horizon_feature_templates` | <code>list of str</code> | Template patterns for horizon-specific dynamic exogenous features, e.g. ['feature_h{h}']. Defaults to None. | <code>None</code>
+`horizons` | <code>int or list of int</code> | Horizons the models were trained for when using one model per horizon: an int for horizons 1 to `horizons` or a list of 1-indexed horizons. Leave None for recursive models; when None, any value from a previous fit is preserved. Defaults to None. | <code>None</code>
+`horizon_features` | <code>dict of int to list of str or list of str</code> | Horizon-specific dynamic exogenous columns the models were trained with, as a mapping of 1-indexed horizons to columns or a list of templates like ['feature_h{h}']. When None, any mapping from a previous fit is preserved. Defaults to None. | <code>None</code>
 `as_numpy` | <code>[bool](#bool)</code> | Whether prediction passes a numpy array to the model instead of a dataframe. When None, any value from a previous fit is preserved (False for a fresh instance). Defaults to None. | <code>None</code>
 `validate_data` | <code>[bool](#bool)</code> | Run data quality validations before warming up. Warns about missing dates and raises on duplicate rows. Defaults to True. | <code>True</code>
 `non_feature_cols` | <code>list of str</code> | Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. When None, keeps the ones from the last fit that are in `df`; pass `[]` to make every column a feature. Defaults to None. | <code>None</code>
@@ -283,7 +277,7 @@ Name | Type | Description
 #### `MLForecast.fit_models`
 
 ```python
-fit_models(X=None, y=None, models_fit_kwargs=None, generator_factory=None)
+fit_models(X, y, models_fit_kwargs=None)
 ```
 
 Manually train models. Use this if you called `MLForecast.preprocess` beforehand.
@@ -292,10 +286,9 @@ Manually train models. Use this if you called `MLForecast.preprocess` beforehand
 
 Name | Type | Description | Default
 ---- | ---- | ----------- | -------
-`X` | <code>pandas or polars DataFrame or numpy array</code> | Features (for recursive forecasting). | <code>None</code>
-`y` | <code>numpy array</code> | Target (for recursive forecasting). | <code>None</code>
+`X` | <code>pandas or polars DataFrame or numpy array</code> | Features. | *required*
+`y` | <code>numpy array</code> | Target. | *required*
 `models_fit_kwargs` | <code>[dict](#dict)</code> | Keyword arguments for each model's fit method. | <code>None</code>
-`generator_factory` | <code>[callable](#callable)</code> | Factory function that returns an iterator yielding (h, X_h, y_h) tuples per horizon. | <code>None</code>
 
 **Returns:**
 
@@ -306,7 +299,7 @@ Name | Type | Description
 #### `MLForecast.cross_validation`
 
 ```python
-cross_validation(df, n_windows, h, id_col='unique_id', time_col='ds', target_col='y', step_size=None, static_features=None, dropna=True, keep_last_n=None, refit=True, max_horizon=None, horizons=None, horizon_features=None, horizon_feature_templates=None, before_predict_callback=None, after_predict_callback=None, prediction_intervals=None, level=None, input_size=None, fitted=False, as_numpy=False, weight_col=None, validate_data=True, *, non_feature_cols=None)
+cross_validation(df, n_windows, h, *, id_col='unique_id', time_col='ds', target_col='y', step_size=None, static_features=None, dropna=True, keep_last_n=None, refit=True, horizons=None, horizon_features=None, before_predict_callback=None, after_predict_callback=None, prediction_intervals=None, level=None, input_size=None, fitted=False, as_numpy=False, weight_col=None, validate_data=True, non_feature_cols=None)
 ```
 
 Perform time series cross validation.
@@ -327,10 +320,8 @@ Name | Type | Description | Default
 `static_features` | <code>list of str</code> | Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features). | <code>None</code>
 `dropna` | <code>[bool](#bool)</code> | Drop rows with missing values produced by the transformations. Defaults to True. | <code>True</code>
 `keep_last_n` | <code>[int](#int)</code> | Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None. | <code>None</code>
-`max_horizon` | <code>[int](#int)</code> | Train this many models, where each model will predict a specific horizon. Defaults to None. | <code>None</code>
-`horizons` | <code>list of int</code> | Train models only for specific horizons (1-indexed). Mutually exclusive with max_horizon. Defaults to None. | <code>None</code>
-`horizon_features` | <code>dict of int to list of str</code> | Explicit mapping of 1-indexed horizons to dynamic exogenous columns. Only supported when using `max_horizon` or `horizons`. Defaults to None. | <code>None</code>
-`horizon_feature_templates` | <code>list of str</code> | Template patterns for horizon-specific dynamic exogenous features. Each template must include exactly one '{h}' placeholder (1-indexed), for example: ['feature_h{h}']. Acts as shorthand for `horizon_features` and is only supported when using `max_horizon` or `horizons`. Defaults to None. | <code>None</code>
+`horizons` | <code>int or list of int</code> | Train one model per horizon instead of a recursive model. An int trains models for horizons 1 to `horizons`, a list trains models only for those horizons (1-indexed), e.g. `[7, 14]`. Defaults to None. | <code>None</code>
+`horizon_features` | <code>dict of int to list of str or list of str</code> | Horizon-specific dynamic exogenous features. A dict explicitly maps 1-indexed horizons to columns. A list holds templates with exactly one '{h}' placeholder (1-indexed), e.g. ['feature_h{h}']. Only supported when using `horizons`. Defaults to None. | <code>None</code>
 `refit` | <code>[bool](#bool) or [int](#int)</code> | Retrain model for each cross validation window. If False, the models are trained at the beginning and then used to predict each window. If positive int, the models are retrained every `refit` windows. The windows that aren't retrained use the prediction intervals of the last fit. Defaults to True. | <code>True</code>
 `before_predict_callback` | <code>[callable](#callable)</code> | Function to call on the features before computing the predictions. This function will take the input dataframe that will be passed to the model for predicting and should return a dataframe with the same structure. The series identifier is on the index. Defaults to None. | <code>None</code>
 `after_predict_callback` | <code>[callable](#callable)</code> | Function to call on the predictions before updating the targets. This function will take a pandas Series with the predictions and should return another one with the same structure. The series identifier is on the index. Defaults to None. | <code>None</code>
