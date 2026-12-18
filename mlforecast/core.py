@@ -1298,14 +1298,6 @@ class TimeSeries:
             # target nulls for each horizon are dropped in MLForecast.fit_models
             # we just drop rows here for which all the target values are null
             target_nulls = target_nulls.all(axis=1)
-        if dropna:
-            feature_nulls = np.full(df.shape[0], False)
-            for feature_vals in features.values():
-                feature_nulls |= np.isnan(feature_vals)
-            keep_rows = ~(feature_nulls | target_nulls)
-        else:
-            # we always want to drop rows with nulls in the target
-            keep_rows = ~target_nulls
 
         df_cols = set(df.columns)
         date_features = [
@@ -1313,6 +1305,27 @@ class TimeSeries:
             for f in self.date_features
             if not all(name in df_cols for name in self._date_feature_output_names(f))
         ]
+        callable_date_cols = [
+            name
+            for feature in self.date_features
+            if callable(feature)
+            for name in self._date_feature_output_names(feature)
+        ]
+        precomputed_callable_date_cols = [
+            name for name in callable_date_cols if name in df_cols
+        ]
+        has_callable_date_features = bool(callable_date_cols)
+        if dropna:
+            feature_nulls = np.full(df.shape[0], False)
+            for feature_vals in features.values():
+                feature_nulls |= np.isnan(feature_vals)
+            for name in precomputed_callable_date_cols:
+                feature_nulls |= ufp.is_nan_or_none(df[name]).to_numpy()
+            keep_rows = ~(feature_nulls | target_nulls)
+        else:
+            # we always want to drop rows with nulls in the target
+            keep_rows = ~target_nulls
+
         # pandas X is assembled from the arrays it needs, without filtering and
         # extending a frame only to copy a subset of it
         build_x = return_X_y and isinstance(df, pd.DataFrame)
@@ -1328,6 +1341,12 @@ class TimeSeries:
                 # a polars frame with no columns has no rows
                 if date_features or not keep_cols:
                     keep_cols.append(self.time_col)
+                if (
+                    dropna
+                    and has_callable_date_features
+                    and self.id_col not in keep_cols
+                ):
+                    keep_cols.append(self.id_col)
                 df = df[keep_cols]
 
         self._dropped_series: Optional[np.ndarray] = None
@@ -1372,6 +1391,7 @@ class TimeSeries:
                     df = ufp.assign_columns(df, feat, features[feat])
 
         # date features
+        computed_date_cols = []
         if date_features:
             times = df[self.time_col]
             if row_mask is not None:
@@ -1390,6 +1410,8 @@ class TimeSeries:
                             new_cols[feat_name] = feat_vals[restore_idxs]
                         else:
                             df[feat_name] = feat_vals[restore_idxs]
+                        if callable(feature):
+                            computed_date_cols.append(feat_name)
             # backend-specific date-feature fast path (pandas positional-map + polars expr build); kept for performance
             elif isinstance(df, pl_DataFrame):
                 exprs = []
@@ -1405,6 +1427,8 @@ class TimeSeries:
                             pl.col(self.time_col), feat
                         ).items():
                             exprs.append(vals.alias(name))
+                            if callable(feat):
+                                computed_date_cols.append(name)
                 feats = unique_dates.to_frame()
                 if exprs:
                     feats = feats.with_columns(*exprs)
@@ -1413,6 +1437,45 @@ class TimeSeries:
                         pl.Series(name=col_name, values=col_vals)
                     )
                 df = df.join(feats, on=self.time_col, how="left")
+
+        if dropna and computed_date_cols:
+            date_nulls = np.zeros(target.shape[0], dtype=bool)
+            for name in computed_date_cols:
+                if build_x:
+                    date_nulls |= pd.isna(new_cols[name])
+                else:
+                    date_nulls |= ufp.is_nan_or_none(df[name]).to_numpy()
+            if date_nulls.any():
+                target = target[~date_nulls]
+                if build_x:
+                    new_cols = {
+                        name: values[~date_nulls] for name, values in new_cols.items()
+                    }
+                    if row_mask is None:
+                        row_mask = ~date_nulls
+                    else:
+                        row_mask[row_mask] = ~date_nulls
+                    surviving_ids = df.loc[row_mask, self.id_col]
+                else:
+                    df = ufp.filter_with_mask(df, ~date_nulls)
+                    surviving_ids = df[self.id_col]
+
+                dropped = np.flatnonzero(
+                    ~pd.Index(np.asarray(self.uids)).isin(np.asarray(surviving_ids))
+                )
+                if self._dropped_series is not None:
+                    dropped = np.setdiff1d(dropped, self._dropped_series)
+                    self._dropped_series = np.union1d(self._dropped_series, dropped)
+                elif dropped.size:
+                    self._dropped_series = dropped
+                if dropped.size:
+                    dropped_ids = reprlib.repr(list(self.uids[dropped]))
+                    _warn(
+                        "The following series were dropped completely "
+                        f"due to the transformations and features: {dropped_ids}.\n"
+                        "These series won't show up if you use `MLForecast.forecast_fitted_values()`.\n"
+                        "You can set `dropna=False` or use transformations that require less samples to mitigate this"
+                    )
 
         # assemble return
         if return_X_y:
