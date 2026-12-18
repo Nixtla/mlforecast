@@ -87,6 +87,31 @@ def test_same_features_for_pandas_and_polars():
         )
 
 
+@pytest.mark.parametrize(
+    "feature",
+    [
+        "dayofweek",
+        "day_of_week",
+        "weekday",
+        "dayofyear",
+        "day_of_year",
+        "weekofyear",
+        "week",
+        "quarter",
+        "month",
+    ],
+)
+def test_string_date_features_match_pandas_on_polars(feature):
+    series = generate_daily_series(2, min_length=400, max_length=500)
+    pd_res = MLForecast(models=[], freq="D", date_features=[feature]).preprocess(series)
+    pl_res = MLForecast(models=[], freq="1d", date_features=[feature]).preprocess(
+        pl.from_pandas(series)
+    )
+    np.testing.assert_array_equal(
+        pl_res[feature].to_numpy(), pd_res[feature].to_numpy(), err_msg=feature
+    )
+
+
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 @pytest.mark.parametrize("same_end", [True, False])
 def test_predict_features_match_future_dates(engine, same_end):
