@@ -331,10 +331,20 @@ def test_direct_models_emit_one_fit_model_per_horizon(series):
     fit_models = [kw for h, s, kw in recorder.events if h == "end" and s == "fit_model"]
     assert [(kw["name"], kw["h"]) for kw in fit_models] == [
         ("LinearRegression", 1),
-        ("LinearRegression", 2),
         ("LinearRegression2", 1),
+        ("LinearRegression", 2),
         ("LinearRegression2", 2),
     ]
+
+
+@pytest.mark.parametrize("horizons", [None, [1, 3]])
+def test_profiler_records_the_horizon_of_each_fit_model(series, horizons):
+    profiler = Profiler()
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1], hooks=[profiler])
+    fcst.fit(series, horizons=horizons)
+    fit_model = [s for s in profiler.spans[0].children if s.stage == "fit_models"]
+    details = [child.details["horizon"] for child in fit_model[0].children]
+    assert details == ([None] if horizons is None else horizons)
 
 
 @pytest.mark.parametrize("max_horizon", [None, 2])

@@ -120,7 +120,7 @@ def test_fit_only_instance_uses_class_defaults():
     )
     model = LinearRegression().fit(X, y)
     expected = ts.predict({"m": model}, horizon=3)
-    for name in ("as_numpy", "max_horizon", "_horizons", "horizon_features_"):
+    for name in ("as_numpy", "_horizons", "horizon_features_"):
         ts.__dict__.pop(name, None)
     pd.testing.assert_frame_equal(ts.predict({"m": model}, horizon=3), expected)
     # the settings a warm clone reads must fall through to the defaults as well
@@ -128,24 +128,22 @@ def test_fit_only_instance_uses_class_defaults():
     pd.testing.assert_frame_equal(warm.predict({"m": model}, horizon=3), expected)
 
 
-def test_clone_warm_keeps_max_horizon_without_horizons():
-    # instances fit before sparse horizons existed (v0.10 to v1.0.2 pickles)
-    # carry max_horizon but no _horizons; the warm clone must stay direct
+def test_clone_warm_keeps_horizons():
     series = generate_daily_series(3, min_length=20, max_length=20)
     ts = TimeSeries(freq="D", lags=[1, 2])
     prep = ts.fit_transform(
-        series, id_col="unique_id", time_col="ds", target_col="y", max_horizon=2
+        series, id_col="unique_id", time_col="ds", target_col="y", horizons=[1, 3]
     )
+    assert [c for c in prep.columns if c.startswith("y")] == ["y1", "y3"]
     models = {"m": {}}
-    for h in range(2):
+    for h in (1, 3):
         rows = prep[f"y{h}"].notna()
         X, y = prep.loc[rows, ts.features_order_], prep.loc[rows, f"y{h}"]
-        models["m"][h + 1] = LinearRegression().fit(X, y)
-    expected = ts.predict(models, horizon=2)
-    ts.__dict__.pop("_horizons")
+        models["m"][h] = LinearRegression().fit(X, y)
+    expected = ts.predict(models, horizon=3)
     warm = ts._clone_warm(series)
-    assert (warm._horizons, warm.max_horizon) == ([0, 1], 2)
-    pd.testing.assert_frame_equal(warm.predict(models, horizon=2), expected)
+    assert warm._horizons == [1, 3]
+    pd.testing.assert_frame_equal(warm.predict(models, horizon=3), expected)
 
 
 # differences
@@ -2250,19 +2248,19 @@ def test_lag_predict(series):
     train = series.drop(valid.index)
 
     ts = TimeSeries(freq="D", lags=[1])
-    for max_horizon in [None, 2]:
-        if max_horizon is None:
+    for horizons in [None, 2]:
+        if horizons is None:
             mod1 = Lag1PlusOneModel()
             mod2 = Lag1PlusOneModel()
         else:
-            mod1 = {h: Lag1PlusOneModel() for h in range(1, max_horizon + 1)}
-            mod2 = {h: Lag1PlusOneModel() for h in range(1, max_horizon + 1)}
+            mod1 = {h: Lag1PlusOneModel() for h in range(1, horizons + 1)}
+            mod2 = {h: Lag1PlusOneModel() for h in range(1, horizons + 1)}
         ts.fit_transform(
             train,
             "unique_id",
             "ds",
             "y",
-            max_horizon=max_horizon,
+            horizons=horizons,
             static_features=["static_0", "static_1"],
         )
         # each model gets the correct historic values

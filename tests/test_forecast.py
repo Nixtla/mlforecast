@@ -2700,11 +2700,8 @@ def test_horizon_features_all_horizon_specific():
         horizons=H,
         horizon_features={1: ["feat_h1"], 2: ["feat_h2"]},
     )
-    from mlforecast.core import TimeSeries  # noqa: F401 — verifying internal state
-
-    exog_cols_all = fcst.ts._dynamic_exog_cols
-    common, _ = fcst.ts._split_horizon_exog_cols(exog_cols_all, fcst.horizon_features_)
-    assert common == []
+    assert fcst.ts._horizon_feature_cols(1) == ["feat_h1", "lag1"]
+    assert fcst.ts._horizon_feature_cols(2) == ["feat_h2", "lag1"]
     preds = fcst.predict(h=H, X_df=future)
     assert _to_pandas(preds).shape[0] == H
     assert _to_pandas(preds)["LinearRegression"].notna().all()
@@ -3634,3 +3631,27 @@ def test_forecast_fitted_values_without_pooled_states():
     del fcst.ts._pooled_states
     with pytest.warns(UserWarning, match="on demand"):
         pd.testing.assert_frame_equal(fcst.forecast_fitted_values(h=2), expected)
+
+
+def test_sparse_horizons_without_one_keep_every_series():
+    df = generate_daily_series(3, min_length=40, max_length=40)
+    fcst = MLForecast(
+        models=[LinearRegression()],
+        freq="D",
+        lags=[1, 2],
+        target_transforms=[Differences([1])],
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*dropped completely")
+        fcst.fit(df, horizons=[3, 5], fitted=True)
+    assert fcst.ts._dropped_series is None
+    fitted = fcst.forecast_fitted_values(h=3)
+    assert fitted["unique_id"].nunique() == 3
+
+
+def test_fitted_values_follow_the_models_after_preprocess():
+    df = generate_daily_series(3, min_length=40, max_length=40)
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    fcst.fit(df, horizons=3, fitted=True)
+    fcst.preprocess(df)
+    assert fcst.forecast_fitted_values(h=1)["h"].unique().tolist() == [1]

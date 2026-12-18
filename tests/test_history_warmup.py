@@ -207,7 +207,7 @@ def test_history_warmup_preserves_prototype_metadata():
     expected = fcst.predict(H)
 
     fcst.history_warmup(series.copy())
-    assert fcst.ts.max_horizon == H
+    assert fcst.ts._horizons == list(range(1, H + 1))
     _assert_preds_equal(expected, fcst.predict(H))
 
 
@@ -240,7 +240,19 @@ def test_history_warmup_preserves_horizon_features_shape():
         df.copy(), static_features=[], horizon_features=horizon_features
     )
     assert fcst.horizon_features_ == expected
-    assert fcst.ts.max_horizon == H
+    assert fcst.ts._horizons == list(range(1, H + 1))
+
+
+def test_history_warmup_rejects_horizon_features_of_untrained_horizons():
+    df = _gen("pandas")[["unique_id", "ds", "y"]]
+    df["exog_h1"] = df["y"] * 0.9
+    df["exog_h2"] = df["y"] * 0.7
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    fcst.fit(df.copy(), static_features=[], horizons=[1, 3])
+    with pytest.raises(ValueError, match=r"configured horizons are \[1, 3\]"):
+        fcst.history_warmup(
+            df.copy(), static_features=[], horizon_features={2: ["exog_h2"]}
+        )
 
 
 def test_history_warmup_preserved_horizon_features_missing_cols():

@@ -12,7 +12,6 @@ from typing import (
     Callable,
     Dict,
     Iterable,
-    Iterator,
     List,
     Optional,
     Sequence,
@@ -43,7 +42,7 @@ from mlforecast.core import (
     _get_dynamic_exog_cols,
     _resolve_static_features,
     _is_int,
-    _validate_horizon_params,
+    _validate_horizons,
 )
 
 from .grouped_array import GroupedArray
@@ -420,19 +419,19 @@ class MLForecast:
         time_col: str,
         target_col: str,
         static_features: Optional[List[str]],
-        horizons: Union[int, List[int], None],
+        horizons: Optional[List[int]],
         horizon_features: Union[Dict[int, List[str]], List[str], None],
         weight_col: Optional[str],
         non_feature_cols: Optional[List[str]],
     ) -> Dict[int, List[str]]:
+        """Map each horizon in `horizons` (normalized, 1-indexed) to its columns."""
         if horizon_features is None:
             return {}
         if horizons is None:
             raise ValueError(
                 "`horizon_features` is only supported when using `horizons`."
             )
-        _, effective_max_horizon = _validate_horizon_params(None, horizons)
-        assert effective_max_horizon is not None
+        max_horizon = horizons[-1]
         exog_cols = self._get_dynamic_exog_cols(
             list(df.columns),
             id_col=id_col,
@@ -451,9 +450,9 @@ class MLForecast:
                         "`horizon_features` keys must be positive integers."
                     )
                 horizon = int(horizon)
-                if horizon > effective_max_horizon:
+                if horizon not in horizons:
                     raise ValueError(
-                        f"`horizon_features` includes horizon {horizon}, but the maximum configured horizon is {effective_max_horizon}."
+                        f"`horizon_features` includes horizon {horizon}, but the configured horizons are {horizons}."
                     )
                 if not isinstance(cols, list) or any(
                     not isinstance(col, str) for col in cols
@@ -493,9 +492,9 @@ class MLForecast:
                     if match is None:
                         continue
                     horizon = int(match.group("h"))
-                    if horizon > effective_max_horizon:
+                    if horizon > max_horizon:
                         raise ValueError(
-                            f"Column '{col}' maps to horizon {horizon}, but the maximum configured horizon is {effective_max_horizon}."
+                            f"Column '{col}' maps to horizon {horizon}, but the maximum configured horizon is {max_horizon}."
                         )
                     if matched_horizon is not None and matched_horizon != horizon:
                         raise ValueError(
@@ -574,6 +573,7 @@ class MLForecast:
         """
         # Run data validations if requested
         self._validate_data_or_warn(df, id_col, time_col, validate_data)
+        horizons = _validate_horizons(horizons)
         resolved_horizon_features = self._resolve_horizon_features(
             df=df,
             id_col=id_col,
@@ -653,6 +653,7 @@ class MLForecast:
             MLForecast: Forecast object with the internal state built from `df`.
         """
         self._validate_data_or_warn(df, id_col, time_col, validate_data)
+        horizons = _validate_horizons(horizons)
         if non_feature_cols is None:
             non_feature_cols = self.ts._kept_non_feature_cols(df)
         resolved_horizon_features = None
@@ -666,7 +667,7 @@ class MLForecast:
                 target_col=target_col,
                 static_features=static_features,
                 non_feature_cols=non_feature_cols,
-                horizons=horizons if horizons is not None else self.ts.max_horizon,
+                horizons=horizons if horizons is not None else self.ts._horizons,
                 horizon_features=horizon_features,
                 weight_col=weight_col,
             )
@@ -718,97 +719,123 @@ class MLForecast:
         if self._transfer_ is not None:
             self._transfer_ = TransferState()
 
-    @_stage("fit_models")
-    def fit_models(
+    def _fit_model(
         self,
-        X: Union[DataFrame, np.ndarray, None] = None,
-        y: Union[np.ndarray, None] = None,
-        models_fit_kwargs: Optional[dict[str, dict[str, Any]]] = None,
-        generator_factory: Optional[Callable[[], Iterator]] = None,
-    ) -> "MLForecast":
-        """Manually train models. Use this if you called `MLForecast.preprocess` beforehand.
+        name: str,
+        model: BaseEstimator,
+        X: Union[DataFrame, np.ndarray],
+        y: np.ndarray,
+        model_fit_kwargs: Optional[dict[str, Any]],
+        h: Optional[int] = None,
+    ) -> BaseEstimator:
+        fit_kwargs = dict(model_fit_kwargs or {})
+        weight_col = self.ts.weight_col
+        if weight_col is not None:
+            fit_kwargs["sample_weight"] = (
+                X[:, 0] if isinstance(X, np.ndarray) else X[weight_col]
+            )
+            X = self._drop_weight(X)
+        if isinstance(model, CatBoostRegressor):
+            # CatBoost consumes pandas, not polars; convert at the model input boundary
+            if isinstance(X, pl_DataFrame):
+                X = X.to_pandas()
+            sample_weight = fit_kwargs.get("sample_weight")
+            if isinstance(sample_weight, pl_Series):
+                fit_kwargs["sample_weight"] = sample_weight.to_numpy()
+        with _span(
+            self,
+            "fit_model",
+            name=name,
+            model=model,
+            X=X,
+            y=y,
+            fit_kwargs=fit_kwargs,
+            h=h,
+        ) as span:
+            span.result = clone(model).fit(X, y, **fit_kwargs)
+        return span.result
 
-        Args:
-            X (pandas or polars DataFrame or numpy array, optional): Features (for recursive forecasting).
-            y (numpy array, optional): Target (for recursive forecasting).
-            models_fit_kwargs (dict, optional): Keyword arguments for each model's fit method.
-            generator_factory (callable, optional): Factory function that returns an iterator yielding (h, X_h, y_h) tuples per horizon, where h is the 1-indexed horizon that keys the model in `models_`.
+    def _drop_weight(
+        self, X: Union[DataFrame, np.ndarray]
+    ) -> Union[DataFrame, np.ndarray]:
+        """`X` without the weight column, which is always the first one."""
+        if self.ts.weight_col is None:
+            return X
+        if isinstance(X, np.ndarray):
+            return X[:, 1:]
+        return ufp.drop_columns(X, self.ts.weight_col)
 
-        Returns:
-            MLForecast: Forecast object with trained models.
-        """
+    def _check_models_fit_kwargs(
+        self, models_fit_kwargs: Optional[dict[str, dict[str, Any]]]
+    ) -> dict[str, dict[str, Any]]:
         models_fit_kwargs = models_fit_kwargs or {}
-        # Check that all keys in models_fit_kwargs match known models
         unknown_models = set(models_fit_kwargs) - set(self.models)
         if unknown_models:
             raise ValueError(
                 f"The following model names in `model_fit_kwargs` are not recognized: {unknown_models}. "
                 f"Valid model names are: {list(self.models)}."
             )
+        return models_fit_kwargs
 
-        def fit_with_weights(
-            name,
-            model,
-            X,
-            y,
-            weight_col,
-            model_fit_kwargs: Optional[dict[str, Any]],
-            h: Optional[int] = None,
-        ):
-            fit_kwargs = dict(model_fit_kwargs or {})
-            if weight_col is not None:
-                if isinstance(X, np.ndarray):
-                    fit_kwargs["sample_weight"] = X[:, 0]
-                    X = X[:, 1:]
-                else:
-                    fit_kwargs["sample_weight"] = X[weight_col]
-                    X = ufp.drop_columns(X, weight_col)
-            if isinstance(model, CatBoostRegressor):
-                # CatBoost consumes pandas, not polars; convert at the model input boundary
-                if isinstance(X, pl_DataFrame):
-                    X = X.to_pandas()
-                sample_weight = fit_kwargs.get("sample_weight")
-                if isinstance(sample_weight, pl_Series):
-                    fit_kwargs["sample_weight"] = sample_weight.to_numpy()
-            with _span(
-                self,
-                "fit_model",
-                name=name,
-                model=model,
-                X=X,
-                y=y,
-                fit_kwargs=fit_kwargs,
-                h=h,
-            ) as span:
-                span.result = clone(model).fit(X, y, **fit_kwargs)
-            return span.result
+    @_stage("fit_models")
+    def fit_models(
+        self,
+        X: Union[DataFrame, np.ndarray],
+        y: np.ndarray,
+        models_fit_kwargs: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> "MLForecast":
+        """Manually train models. Use this if you called `MLForecast.preprocess` beforehand.
 
-        self.models_: Dict[str, Union[BaseEstimator, Dict[int, BaseEstimator]]] = {}
+        Args:
+            X (pandas or polars DataFrame or numpy array): Features.
+            y (numpy array): Target.
+            models_fit_kwargs (dict, optional): Keyword arguments for each model's fit method.
 
-        if generator_factory is not None:
-            # Direct forecasting with generator factory
-            # Models are stored as dict keyed by horizon (1-indexed)
-            for name, model in self.models.items():
-                model_fit_kwargs = models_fit_kwargs.get(name, None)
-                self.models_[name] = {}
-                # Create fresh generator for each model (generators are single-use)
-                horizon_gen = generator_factory()
-                for h, X_h, y_h in horizon_gen:
-                    fitted = fit_with_weights(
-                        name, model, X_h, y_h, self.ts.weight_col, model_fit_kwargs, h
-                    )
-                    self.models_[name][h] = fitted
-        else:
-            # Recursive forecasting (unchanged)
-            assert X is not None and y is not None, (
-                "X and y are required when generator_factory is not provided"
+        Returns:
+            MLForecast: Forecast object with trained models.
+        """
+        models_fit_kwargs = self._check_models_fit_kwargs(models_fit_kwargs)
+        self.models_: Dict[str, Union[BaseEstimator, Dict[int, BaseEstimator]]] = {
+            name: self._fit_model(name, model, X, y, models_fit_kwargs.get(name))
+            for name, model in self.models.items()
+        }
+        self._train_ends_ = _train_ends(self.ts)
+        self._transfer_ = None
+        return self
+
+    @_stage("fit_models")
+    def _fit_direct_models(
+        self,
+        prep: DFType,
+        original_df: DFType,
+        models_fit_kwargs: Optional[dict[str, dict[str, Any]]] = None,
+        fitted: bool = False,
+    ) -> "MLForecast":
+        """Train one model per horizon, keyed by the 1-indexed horizon.
+
+        With `fitted=True` also stores the in-sample predictions.
+        """
+        ts = self.ts
+        assert ts._horizons is not None
+        models_fit_kwargs = self._check_models_fit_kwargs(models_fit_kwargs)
+        self.models_ = {name: {} for name in self.models}
+        weight = [] if ts.weight_col is None else [ts.weight_col]
+        parts = []
+        # each horizon's features are built once and shared by all the models
+        for h in ts._horizons:
+            X_h, y_h, valid = ts._horizon_X(
+                prep, original_df, h, weight + ts._horizon_feature_cols(h)
             )
             for name, model in self.models.items():
-                model_fit_kwargs = models_fit_kwargs.get(name, None)
-                self.models_[name] = fit_with_weights(
-                    name, model, X, y, self.ts.weight_col, model_fit_kwargs
+                self.models_[name][h] = self._fit_model(  # type: ignore[index]
+                    name, model, X_h, y_h, models_fit_kwargs.get(name), h
                 )
-        self._train_ends_ = _train_ends(self.ts)
+            if fitted:
+                X_h = self._drop_weight(X_h)
+                parts.append(self._direct_fitted_part(prep, valid, X_h, y_h, h))
+        if fitted:
+            self.fcst_fitted_values_ = self._concat_direct_fitted(parts)
+        self._train_ends_ = _train_ends(ts)
         self._transfer_ = None
         return self
 
@@ -900,12 +927,7 @@ class MLForecast:
         x_cols = self.ts.features_order_
         if weight_col is not None:
             x_cols = [weight_col, *x_cols]
-        X = prep[x_cols]
-        targets = [c for c in prep.columns if re.match(rf"^{target_col}\d*$", c)]
-        if len(targets) == 1:
-            targets = targets[0]
-        y = prep[targets].to_numpy()
-        return X, y
+        return prep[x_cols], prep[target_col].to_numpy()
 
     def _compute_fitted_values(
         self,
@@ -915,173 +937,73 @@ class MLForecast:
         id_col: str,
         time_col: str,
         target_col: str,
-        max_horizon: Optional[int],
-        weight_col: Optional[str],
-        original_df: Optional[DFType] = None,
     ) -> DFType:
-        if weight_col is not None:
-            if isinstance(X, np.ndarray):
-                X = X[:, 1:]
-            else:
-                X = ufp.drop_columns(X, weight_col)
+        X = self._drop_weight(X)
         base = ufp.copy_if_pandas(base, deep=False)
         sort_idxs = ufp.maybe_compute_sort_indices(base, id_col, time_col)
         if sort_idxs is not None:
             base = ufp.take_rows(base, sort_idxs)
             X = ufp.take_rows(X, sort_idxs)
             y = y[sort_idxs]
-        if max_horizon is None:
-            fitted_values = ufp.assign_columns(base, target_col, y)
-            for name, model in self.models_.items():
-                assert not isinstance(model, dict)  # mypy
-                preds = model.predict(X)
-                fitted_values = ufp.assign_columns(fitted_values, name, preds)
-            fitted_values = self._invert_transforms_fitted(fitted_values)
-        else:
-            # Use the passed y array which has shape (n_rows, max_horizon)
-            # y was already extracted from prep by _extract_X_y and contains expanded targets
-            exog_cols = self.ts._dynamic_exog_cols
-            common_exog_cols, horizon_exog_map = self.ts._split_horizon_exog_cols(
-                exog_cols, self.horizon_features_
+        fitted_values = ufp.assign_columns(base, target_col, y)
+        for name, model in self.models_.items():
+            assert not isinstance(model, dict)  # mypy
+            preds = model.predict(X)
+            fitted_values = ufp.assign_columns(fitted_values, name, preds)
+        fitted_values = self._invert_transforms_fitted(fitted_values)
+        self._stop_storing_fitted()
+        return fitted_values
+
+    def _direct_fitted_part(
+        self,
+        prep: DFType,
+        valid: np.ndarray,
+        X: Union[DFType, np.ndarray],
+        y: np.ndarray,
+        h: int,
+    ) -> DFType:
+        """In-sample predictions of the horizon `h` models for the `valid` rows of `prep`."""
+        ts = self.ts
+        ids_times = [ts.id_col, ts.time_col]
+        part = ufp.filter_with_mask(prep[ids_times], valid)
+        part = ufp.assign_columns(part, ts.target_col, y)
+        for name, horizon_models in self.models_.items():
+            assert isinstance(horizon_models, dict)  # mypy
+            part = ufp.assign_columns(part, name, horizon_models[h].predict(X))
+        # the inverse target transforms expect the rows sorted by series and time
+        sort_idxs = ufp.maybe_compute_sort_indices(part, *ids_times)
+        if sort_idxs is not None:
+            part = ufp.take_rows(part, sort_idxs)
+        part = self._invert_transforms_fitted(part)
+        return ufp.assign_columns(part, "h", np.int64(h))
+
+    def _concat_direct_fitted(self, parts: List[DFType]) -> DFType:
+        self._stop_storing_fitted()
+        return ufp.drop_index_if_pandas(
+            ufp.vertical_concat(parts, match_categories=False)
+        )
+
+    def _compute_direct_fitted_values(
+        self, prep: DFType, original_df: DFType
+    ) -> DFType:
+        """In-sample predictions of each horizon's models, with an `h` column."""
+        ts = self.ts
+        assert ts._horizons is not None
+        parts = []
+        for h in ts._horizons:
+            X_h, y_h, valid = ts._horizon_X(
+                prep, original_df, h, ts._horizon_feature_cols(h)
             )
+            parts.append(self._direct_fitted_part(prep, valid, X_h, y_h, h))
+        return self._concat_direct_fitted(parts)
 
-            # Only allocate entries for trained horizons (sparse or dense).
-            trained_horizons = sorted(
-                {h - 1 for hm in self.models_.values() for h in hm}
-            )
-            horizon_fitted_values = {}
-            for h in trained_horizons:
-                y_h = y[:, h] if y.ndim == 2 else y
-                horizon_base = ufp.copy_if_pandas(base, deep=True)
-                horizon_base = ufp.assign_columns(horizon_base, target_col, y_h)
-                horizon_fitted_values[h] = horizon_base
-
-            # Check if models were trained with numpy arrays
-            models_trained_with_numpy = self.ts.as_numpy
-
-            # Precompute per-horizon aligned features and validity masks once,
-            # shared across all models to avoid redundant joins per model.
-            x_cols: Optional[List[str]] = (
-                list(X.columns) if hasattr(X, "columns") else None
-            )
-            feature_idx = {c: i for i, c in enumerate(self.ts.features_order_)}
-            horizon_cache = {}  # h -> (X_h, valid_mask)
-            for h in trained_horizons:
-                y_h = y[:, h] if y.ndim == 2 else y
-                valid_target = ~np.isnan(y_h)
-                x_cols_h: Optional[List[str]]
-                if self.horizon_features_:
-                    x_cols_h = self.ts._get_cols_for_horizon(
-                        h, common_exog_cols, horizon_exog_map, exog_cols
-                    )
-                else:
-                    x_cols_h = x_cols
-                exog_cols_h = (
-                    [c for c in x_cols_h if c in exog_cols]
-                    if x_cols_h is not None
-                    else exog_cols
-                )
-                if not hasattr(X, "columns"):
-                    if x_cols_h is not None:
-                        col_idx = np.array(
-                            [feature_idx[c] for c in x_cols_h], dtype=np.int32
-                        )
-                        X_h = X[:, col_idx]
-                    else:
-                        X_h = X
-                    horizon_cache[h] = (X_h, valid_target)
-                    continue
-
-                if h == 0 or not exog_cols_h or original_df is None:
-                    if x_cols_h is not None:
-                        X_h = X[x_cols_h]
-                    else:
-                        X_h = X
-                    horizon_cache[h] = (X_h, valid_target)
-                else:
-                    non_exog_cols = (
-                        [c for c in x_cols_h if c not in exog_cols]
-                        if x_cols_h is not None
-                        else None
-                    )
-                    offset_times = ufp.offset_times(base[time_col], self.ts.freq, h)
-
-                    if isinstance(base, pl_DataFrame):
-                        lookup_df = (
-                            base[[id_col]]
-                            .with_columns(pl_Series("_offset_time", offset_times))
-                            .with_row_index("_row_idx")
-                        )
-                        exog_source = original_df[[id_col, time_col] + exog_cols_h]
-                        exog_renamed = exog_source.rename({time_col: "_offset_time"})
-                        merged = lookup_df.join(
-                            exog_renamed, on=[id_col, "_offset_time"], how="left"
-                        )
-                        merged = merged.sort("_row_idx")
-                        if non_exog_cols:
-                            X_h = X[non_exog_cols]
-                            for col in exog_cols_h:
-                                X_h = X_h.with_columns(merged[col].alias(col))
-                            X_h = X_h[x_cols_h]
-                        else:
-                            X_h = X
-                    else:
-                        lookup_df = base[[id_col]].copy()
-                        lookup_df["_offset_time"] = offset_times
-                        lookup_df["_row_idx"] = np.arange(len(base))
-                        exog_source = original_df[[id_col, time_col] + exog_cols_h]
-                        exog_renamed = exog_source.rename(
-                            columns={time_col: "_offset_time"}
-                        )
-                        merged = lookup_df.merge(
-                            exog_renamed, on=[id_col, "_offset_time"], how="left"
-                        )
-                        merged = merged.sort_values("_row_idx")
-                        if non_exog_cols:
-                            X_h = X[non_exog_cols].copy()
-                            for col in exog_cols_h:
-                                X_h[col] = merged[col].values
-                            X_h = X_h[x_cols_h]
-                        else:
-                            X_h = X
-
-                    valid = valid_target.copy()
-                    for col in exog_cols_h:
-                        valid &= ~ufp.is_nan_or_none(X_h[col]).to_numpy()
-                    horizon_cache[h] = (X_h, valid)
-
-            for name, horizon_models in self.models_.items():
-                for horizon, model in horizon_models.items():
-                    h = horizon - 1
-                    X_h, valid = horizon_cache[h]
-                    X_valid = ufp.filter_with_mask(X_h, valid)
-                    X_pred = (
-                        ufp.to_numpy(X_valid) if models_trained_with_numpy else X_valid
-                    )
-                    preds_valid = model.predict(X_pred)
-                    preds = np.full(len(X_h), np.nan)
-                    preds[valid] = preds_valid
-                    horizon_fitted_values[h] = ufp.assign_columns(
-                        horizon_fitted_values[h], name, preds
-                    )
-
-            for h, horizon_df in horizon_fitted_values.items():
-                _, keep_mask = horizon_cache[h]
-                horizon_df = ufp.filter_with_mask(horizon_df, keep_mask)
-                horizon_df = ufp.copy_if_pandas(horizon_df, deep=True)
-                horizon_df = self._invert_transforms_fitted(horizon_df)
-                horizon_df = ufp.assign_columns(horizon_df, "h", np.int64(h + 1))
-                horizon_fitted_values[h] = horizon_df
-            fitted_values = ufp.vertical_concat(
-                list(horizon_fitted_values.values()), match_categories=False
-            )
+    def _stop_storing_fitted(self) -> None:
         if self.ts.target_transforms is not None:
             for tfm in self.ts.target_transforms[::-1]:
                 if hasattr(tfm, "store_fitted"):
                     tfm.store_fitted = False
                 if hasattr(tfm, "fitted_"):
                     tfm.fitted_ = []
-        return fitted_values
 
     def _compute_recursive_fitted_values_on_demand(
         self,
@@ -1294,18 +1216,23 @@ class MLForecast:
                     tfm.store_fitted = True
         self.prediction_intervals = prediction_intervals
         self._calibration_ = None
+        horizons = _validate_horizons(horizons)
         if prediction_intervals is not None:
-            internal_horizons, known_h = _validate_horizon_params(None, horizons)
-            intervals = prediction_intervals.resolve(known_h)
-            if internal_horizons is not None and not set(range(intervals.h)) <= set(
-                internal_horizons
+            intervals = prediction_intervals.resolve(
+                None if horizons is None else horizons[-1]
+            )
+            if horizons is not None and not set(range(1, intervals.h + 1)) <= set(
+                horizons
             ):
-                fix = (
-                    f"Pass `PredictionIntervals(h=...)` with h <= {known_h}."
-                    if internal_horizons == list(range(known_h))
-                    else "Pass an int as `horizons`, or "
-                    "`PredictionIntervals(h=1)`."
+                # largest h with a model for every step from 1 to h
+                max_h = next(
+                    (i for i, x in enumerate(horizons) if x != i + 1), len(horizons)
                 )
+                fixes = [] if max_h == len(horizons) else ["pass an int as `horizons`"]
+                if max_h:
+                    fixes.append(f"pass `PredictionIntervals(h=...)` with h <= {max_h}")
+                fix = " or ".join(fixes) + "."
+                fix = fix[0].upper() + fix[1:]
                 raise ValueError(
                     "Prediction intervals require a model for every step of their "
                     f"`h`. {fix}"
@@ -1324,84 +1251,26 @@ class MLForecast:
                 horizon_features=horizon_features,
                 as_numpy=as_numpy,
             )
+        prep = self.preprocess(
+            df=df,
+            id_col=id_col,
+            time_col=time_col,
+            target_col=target_col,
+            static_features=static_features,
+            non_feature_cols=non_feature_cols,
+            dropna=dropna,
+            keep_last_n=keep_last_n,
+            horizons=horizons,
+            horizon_features=horizon_features,
+            # direct models select their features per horizon from the frame
+            return_X_y=horizons is None and not fitted,
+            as_numpy=as_numpy,
+            weight_col=weight_col,
+            validate_data=validate_data,
+        )
         if horizons is not None:
-            # Preprocess to get DataFrame with expanded targets
-            prep = self.preprocess(
-                df=df,
-                id_col=id_col,
-                time_col=time_col,
-                target_col=target_col,
-                static_features=static_features,
-                non_feature_cols=non_feature_cols,
-                dropna=dropna,
-                keep_last_n=keep_last_n,
-                horizons=horizons,
-                horizon_features=horizon_features,
-                return_X_y=False,
-                as_numpy=as_numpy,
-                weight_col=weight_col,
-                validate_data=validate_data,
-            )
-
-            # Get the effective max horizon and internal horizons from preprocessing
-            effective_max_horizon = self.ts.max_horizon
-            internal_horizons = self.ts._horizons
-            assert internal_horizons is not None
-
-            # Store original df for exog lookup in generator
-            original_df = df
-
-            # Factory function - creates fresh generator for each model
-            def generator_factory():
-                return self.ts._transform_per_horizon(
-                    prep, original_df, internal_horizons, target_col, as_numpy
-                )
-
-            # Train models using generator factory
-            self.fit_models(
-                generator_factory=generator_factory, models_fit_kwargs=models_fit_kwargs
-            )
-
-            if fitted:
-                assert not isinstance(
-                    prep, tuple
-                )  # return_X_y=False ensures prep is a DataFrame
-                base = prep[[id_col, time_col]]
-                X, y = self._extract_X_y(prep, target_col, weight_col)
-                # Keep X as DataFrame for exog alignment in _compute_fitted_values
-                # (don't convert to numpy even if as_numpy=True)
-                fitted_values = self._compute_fitted_values(
-                    base=base,
-                    X=X,
-                    y=y,
-                    id_col=id_col,
-                    time_col=time_col,
-                    target_col=target_col,
-                    max_horizon=effective_max_horizon,
-                    weight_col=self.ts.weight_col,
-                    original_df=original_df,
-                )
-                fitted_values = ufp.drop_index_if_pandas(fitted_values)
-                self.fcst_fitted_values_ = fitted_values
-                if hasattr(self, "_fitted_train_df_"):
-                    delattr(self, "_fitted_train_df_")
+            self._fit_direct_models(prep, df, models_fit_kwargs, fitted)
         else:
-            # Standard recursive path (unchanged)
-            prep = self.preprocess(
-                df=df,
-                id_col=id_col,
-                time_col=time_col,
-                target_col=target_col,
-                static_features=static_features,
-                non_feature_cols=non_feature_cols,
-                dropna=dropna,
-                keep_last_n=keep_last_n,
-                horizon_features=horizon_features,
-                return_X_y=not fitted,
-                as_numpy=as_numpy,
-                weight_col=weight_col,
-                validate_data=validate_data,
-            )
             if isinstance(prep, tuple):
                 X, y = prep
             else:
@@ -1409,25 +1278,25 @@ class MLForecast:
                 X, y = self._extract_X_y(prep, target_col, weight_col)
                 if as_numpy:
                     X = ufp.to_numpy(X)
-                del prep
+            del prep
             self.fit_models(X, y, models_fit_kwargs)
             if fitted:
-                fitted_values = self._compute_fitted_values(
-                    base=base,
-                    X=X,
-                    y=y,
-                    id_col=id_col,
-                    time_col=time_col,
-                    target_col=target_col,
-                    max_horizon=None,
-                    weight_col=self.ts.weight_col,
+                self.fcst_fitted_values_ = ufp.drop_index_if_pandas(
+                    self._compute_fitted_values(
+                        base=base,
+                        X=X,
+                        y=y,
+                        id_col=id_col,
+                        time_col=time_col,
+                        target_col=target_col,
+                    )
                 )
-                fitted_values = ufp.drop_index_if_pandas(fitted_values)
-                self.fcst_fitted_values_ = fitted_values
-                if cache_train_df:
-                    self._fitted_train_df_ = ufp.copy_if_pandas(df, deep=True)
-                elif hasattr(self, "_fitted_train_df_"):
-                    delattr(self, "_fitted_train_df_")
+        if fitted:
+            # multi-step recursive fitted values are computed from the training data
+            if horizons is None and cache_train_df:
+                self._fitted_train_df_ = ufp.copy_if_pandas(df, deep=True)
+            elif hasattr(self, "_fitted_train_df_"):
+                delattr(self, "_fitted_train_df_")
         return self
 
     def forecast_fitted_values(
@@ -1478,9 +1347,7 @@ class MLForecast:
                 res = ufp.assign_columns(res, "h", np.int64(h))
             return _ensure_h_int64(res)
 
-        first_model = next(iter(self.models_.values()))
-        is_direct = isinstance(first_model, dict)
-        if is_direct:
+        if isinstance(next(iter(self.models_.values())), dict):
             res = self.fcst_fitted_values_
             if "h" not in res.columns:
                 raise ValueError(
@@ -1576,16 +1443,15 @@ class MLForecast:
                 "No fitted models found. You have to call fit or preprocess + fit_models. "
                 "If you used cross_validation before please fit again."
             )
-        first_model = next(iter(self.models_.values()))
-        # Models are stored as dict for direct forecasting
-        first_model_is_multi = isinstance(first_model, dict)
-        max_horizon = self.ts.max_horizon
-        if first_model_is_multi and max_horizon is None:
+        # one model per horizon is stored as a dict keyed by horizon
+        first_model_is_multi = isinstance(next(iter(self.models_.values())), dict)
+        is_direct = self.ts._horizons is not None
+        if first_model_is_multi and not is_direct:
             raise ValueError(
                 "Found one model per horizon but no `horizons`. "
                 "If you ran preprocess after fit please run fit again."
             )
-        elif not first_model_is_multi and max_horizon is not None:
+        elif not first_model_is_multi and is_direct:
             raise ValueError(
                 "Found a single model for all horizons but the series were "
                 "preprocessed with `horizons`. "
@@ -1942,6 +1808,7 @@ class MLForecast:
         # Run data validations once on full dataset if requested
         if validate_data:
             self._validate_data(df, id_col, time_col)
+        horizons = _validate_horizons(horizons)
 
         if prediction_intervals is not None and prediction_intervals.h is None:
             prediction_intervals = dataclasses.replace(prediction_intervals, h=h)
@@ -2016,29 +1883,29 @@ class MLForecast:
                             horizons=horizons,
                             horizon_features=horizon_features,
                             return_X_y=False,
+                            as_numpy=as_numpy,
                             weight_col=weight_col,
                             validate_data=False,
                         )
                     assert not isinstance(prep, tuple)
-                    effective_max_horizon = self.ts.max_horizon
-                    base = prep[[id_col, time_col]]
-                    train_X, train_y = self._extract_X_y(prep, target_col, weight_col)
-                    if as_numpy:
-                        train_X = ufp.to_numpy(train_X)
+                    if horizons is not None:
+                        fitted_values = self._compute_direct_fitted_values(prep, train)
+                    else:
+                        base = prep[[id_col, time_col]]
+                        train_X, train_y = self._extract_X_y(
+                            prep, target_col, weight_col
+                        )
+                        if as_numpy:
+                            train_X = ufp.to_numpy(train_X)
+                        fitted_values = self._compute_fitted_values(
+                            base=base,
+                            X=train_X,
+                            y=train_y,
+                            id_col=id_col,
+                            time_col=time_col,
+                            target_col=target_col,
+                        )
                     del prep
-                    fitted_values = self._compute_fitted_values(
-                        base=base,
-                        X=train_X,
-                        y=train_y,
-                        id_col=id_col,
-                        time_col=time_col,
-                        target_col=target_col,
-                        max_horizon=effective_max_horizon,
-                        weight_col=weight_col,
-                        original_df=train
-                        if effective_max_horizon is not None
-                        else None,
-                    )
                     fitted_values = ufp.assign_columns(fitted_values, "fold", i_window)
                     cv_fitted_values.append(fitted_values)
                 X_df = self.ts._future_inputs(valid)
@@ -2083,24 +1950,9 @@ class MLForecast:
                 sort_idxs = ufp.maybe_compute_sort_indices(result, id_col, time_col)
                 if sort_idxs is not None:
                     result = ufp.take_rows(result, sort_idxs)
-                # Calculate expected rows accounting for sparse horizons
-                internal_horizons = self.ts._horizons
-                full_range = (
-                    list(range(self.ts.max_horizon)) if self.ts.max_horizon else None
-                )
-                is_sparse = (
-                    internal_horizons is not None and internal_horizons != full_range
-                )
-                if is_sparse:
-                    # Sparse horizons: expect only predictions for trained horizons <= h
-                    assert internal_horizons is not None
-                    n_trained_horizons = sum(th < h for th in internal_horizons)
-                    n_series = nw.from_native(
-                        valid[id_col], series_only=True
-                    ).n_unique()
-                    expected_rows = n_trained_horizons * n_series
-                else:
-                    expected_rows = valid.shape[0]
+                # direct models only predict the trained horizons up to h
+                n_steps = h if horizons is None else sum(x <= h for x in horizons)
+                expected_rows = valid.shape[0] * n_steps // h
                 if result.shape[0] < expected_rows:
                     raise ValueError(
                         "Cross validation result produced less results than expected. "

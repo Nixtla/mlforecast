@@ -21,6 +21,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    TypeGuard,
     Union,
 )
 
@@ -177,51 +178,34 @@ def _date_feature_name(feature: DateFeature) -> str:
     return feature
 
 
-def _is_int(x: Any) -> bool:
+def _is_int(x: Any) -> TypeGuard[int]:
     return isinstance(x, numbers.Integral) and not isinstance(x, bool)
 
 
-def _validate_horizon_params(
-    max_horizon: Optional[int], horizons: Union[int, List[int], None]
-) -> Tuple[Optional[List[int]], Optional[int]]:
-    """Validate and normalize horizon parameters.
+def _validate_horizons(
+    horizons: Union[int, Iterable[int], None],
+) -> Optional[List[int]]:
+    """Sorted 1-indexed horizons of the direct models, None for recursive.
 
-    Args:
-        max_horizon: Train models for all horizons 1 to max_horizon.
-        horizons: Train models for horizons 1 to `horizons` (int) or only for
-            specific horizons (list, 1-indexed).
-
-    Returns:
-        Tuple of (internal_horizons, effective_max_horizon):
-        - internal_horizons: 0-indexed list of horizons, or None for recursive mode
-        - effective_max_horizon: Maximum horizon value (for target expansion)
+    An int `n` means horizons 1 to `n`.
     """
-    if max_horizon is not None and horizons is not None:
-        raise ValueError("Cannot specify both 'max_horizon' and 'horizons'")
-
-    if isinstance(horizons, numbers.Integral) and not isinstance(horizons, bool):
+    if horizons is None:
+        return None
+    if _is_int(horizons):
         if horizons < 1:
             raise ValueError("`horizons` must be a positive integer")
-        max_horizon, horizons = int(horizons), None
-
-    if horizons is not None:
-        # iterators are rejected: fit validates `horizons` more than once
-        if not isinstance(horizons, Iterable) or isinstance(horizons, (str, Iterator)):
-            raise ValueError(
-                "`horizons` must be a positive integer or a list of positive integers"
-            )
-        horizons = list(horizons)
-        if not horizons:
-            raise ValueError("'horizons' cannot be empty")
-        if not all(_is_int(h) and h > 0 for h in horizons):
-            raise ValueError("All horizons must be positive integers")
-        horizons = sorted({int(h) for h in horizons})  # dedupe and sort
-        return [h - 1 for h in horizons], max(horizons)  # 0-indexed, max
-
-    if max_horizon is not None:
-        return list(range(max_horizon)), max_horizon
-
-    return None, None
+        return list(range(1, int(horizons) + 1))
+    # iterators are rejected: fit validates `horizons` more than once
+    if not isinstance(horizons, Iterable) or isinstance(horizons, (str, Iterator)):
+        raise ValueError(
+            "`horizons` must be a positive integer or a list of positive integers"
+        )
+    horizons = list(horizons)
+    if not horizons:
+        raise ValueError("'horizons' cannot be empty")
+    if not all(_is_int(h) and h > 0 for h in horizons):
+        raise ValueError("All horizons must be positive integers")
+    return sorted({int(h) for h in horizons})
 
 
 def _sort_bucket_by(tfm: _BaseLagTransform) -> _BaseLagTransform:
@@ -386,7 +370,7 @@ class TimeSeries:
     # that only went through ``_fit`` (LightGBMCV, distributed partitions) and
     # older pickles fall through to the value ``predict`` assumed for them.
     as_numpy: bool = False
-    max_horizon: Optional[int] = None
+    # 1-indexed horizons of the direct models, None for recursive
     _horizons: Optional[List[int]] = None
     # shared dict is safe: every writer rebinds the attribute
     horizon_features_: Dict[int, List[str]] = {}
@@ -894,41 +878,16 @@ class TimeSeries:
             (self.id_col, self.time_col, self.target_col, self.weight_col),
         )
 
-    def _split_horizon_exog_cols(
-        self,
-        exog_cols: List[str],
-        horizon_features: Dict[int, List[str]],
-    ) -> Tuple[List[str], Dict[int, List[str]]]:
-        """Split exogenous columns into common and horizon-specific sets."""
-        if not horizon_features:
-            return exog_cols, {}
-        matched_cols = {
-            col
-            for cols in horizon_features.values()
-            for col in cols
-            if col in exog_cols
-        }
-        common_exog = [c for c in exog_cols if c not in matched_cols]
-        return common_exog, horizon_features
+    def _horizon_feature_cols(self, h: int) -> List[str]:
+        """Features of the model for horizon `h`, in training order.
 
-    def _get_cols_for_horizon(
-        self,
-        h: int,
-        common_exog: List[str],
-        horizon_exog_map: Dict[int, List[str]],
-        exog_cols: List[str],
-    ) -> List[str]:
-        """Return the ordered feature columns to use for 0-indexed horizon h.
-
-        ``horizon_exog_map`` uses 1-indexed keys (matching the user-facing
-        ``horizon_features`` dict), so we convert with ``h + 1``.
+        Columns in `horizon_features_` are only used by their own horizons.
         """
-        # Internal horizons are 0-indexed; user-facing horizon_features keys are
-        # 1-indexed, hence the +1 conversion here.
-        allowed_exog = common_exog + horizon_exog_map.get(h + 1, [])
-        return [
-            c for c in self.features_order_ if c not in exog_cols or c in allowed_exog
-        ]
+        if not self.horizon_features_:
+            return self.features_order_
+        own = set(self.horizon_features_.get(h, []))
+        specific = {c for cols in self.horizon_features_.values() for c in cols}
+        return [c for c in self.features_order_ if c not in specific or c in own]
 
     def __repr__(self):
         return (
@@ -1264,8 +1223,7 @@ class TimeSeries:
         self,
         df: DFType,
         dropna: bool = True,
-        max_horizon: Optional[int] = None,
-        horizons: Union[int, List[int], None] = None,
+        horizons: Optional[List[int]] = None,
         return_X_y: bool = False,
         as_numpy: bool = False,
     ) -> DFType:
@@ -1276,17 +1234,11 @@ class TimeSeries:
         Args:
             df: Input dataframe
             dropna: Drop rows with missing values
-            max_horizon: Train models for all horizons 1 to max_horizon
-            horizons: Train models for horizons 1 to `horizons` (int) or only
-                for specific 1-indexed horizons (list)
+            horizons: Sorted 1-indexed horizons of the direct models, which
+                get one target column each. None builds the recursive target.
             return_X_y: Return tuple of (X, y) instead of dataframe
             as_numpy: Convert X to numpy array
         """
-        # Validate and normalize horizon parameters
-        self._horizons, effective_max_horizon = _validate_horizon_params(
-            max_horizon, horizons
-        )
-
         # we need to compute all transformations in case they save state
         features = self._compute_transforms(
             transforms=self.transforms, updates_only=False
@@ -1302,25 +1254,26 @@ class TimeSeries:
                 features[k] = v[self._restore_idxs]
 
         # target
-        self.max_horizon = effective_max_horizon
-        if effective_max_horizon is None:
+        if horizons is None:
             target = self.ga.data
         else:
-            target = self.ga.expand_target(effective_max_horizon)
+            target = self.ga.expand_target(horizons)
         if self._restore_idxs is not None:
             target = target[self._restore_idxs]
 
         # determine rows to keep
-        target_nulls = np.isnan(target)
-        if target_nulls.ndim == 2:
-            # target nulls for each horizon are dropped in MLForecast.fit_models
-            # we just drop rows here for which all the target values are null
-            target_nulls = target_nulls.all(axis=1)
+        y_nulls = np.isnan(self.ga.data)
+        if self._restore_idxs is not None:
+            y_nulls = y_nulls[self._restore_idxs]
+        # rows are dropped when every horizon's target is null (each direct
+        # model drops its own nulls) and series when their own value is null
+        target_nulls = y_nulls if horizons is None else np.isnan(target).all(axis=1)
         if dropna:
             feature_nulls = np.full(df.shape[0], False)
             for feature_vals in features.values():
                 feature_nulls |= np.isnan(feature_vals)
             keep_rows = ~(feature_nulls | target_nulls)
+            y_nulls = y_nulls | feature_nulls
         else:
             # we always want to drop rows with nulls in the target
             keep_rows = ~target_nulls
@@ -1362,7 +1315,7 @@ class TimeSeries:
             last_idxs = self.ga.indptr[1:] - 1
             if self._sort_idxs is not None:
                 last_idxs = self._sort_idxs[last_idxs]
-            last_vals_nan = ~keep_rows[last_idxs]
+            last_vals_nan = y_nulls[last_idxs]
             if last_vals_nan.any():
                 self._dropped_series = np.where(last_vals_nan)[0]
                 dropped_ids = reprlib.repr(list(self.uids[self._dropped_series]))
@@ -1441,13 +1394,11 @@ class TimeSeries:
             if as_numpy:
                 X = ufp.to_numpy(X)
             return X, target
-        if effective_max_horizon is not None:
+        if horizons is not None:
             # remove original target
             out_cols = [c for c in df.columns if c != self.target_col]
             df = df[out_cols]
-            target_names = [
-                f"{self.target_col}{i}" for i in range(effective_max_horizon)
-            ]
+            target_names = [f"{self.target_col}{h}" for h in horizons]
             df = ufp.assign_columns(df, target_names, target)
         else:
             df = ufp.copy_if_pandas(df, deep=False)
@@ -1476,132 +1427,65 @@ class TimeSeries:
         columns = pd.Index(x_cols, name=df.columns.name)
         return pd.DataFrame(data, index=index, columns=columns, copy=False)
 
-    def _transform_per_horizon(
+    def _horizon_X(
         self,
         prep: DFType,
         original_df: DFType,
-        horizons: List[int],
-        target_col: str,
-        as_numpy: bool = False,
-    ) -> Iterator[Tuple[int, Union[DFType, np.ndarray], np.ndarray]]:
-        """Generator that yields (h, X, y) tuples for each horizon.
+        h: int,
+        cols: List[str],
+    ) -> Tuple[Union[DFType, np.ndarray], np.ndarray, np.ndarray]:
+        """Features (`cols`) and target of the horizon `h` model, and the rows of `prep` they come from.
 
-        For horizon h:
-        - Dynamic exogenous features are aligned to predict h steps ahead
-        - Target at each horizon is taken from the preprocessed dataframe
-        - Lag/date features remain unchanged (computed from current time)
-
-        Args:
-            prep: Preprocessed dataframe with expanded targets (y0, y1, ..., y{max_horizon-1})
-            original_df: Original input dataframe for exog feature lookup
-            horizons: List of horizons to process (0-indexed)
-            target_col: Name of target column
-            as_numpy: Whether to convert X to numpy array
-
-        Yields:
-            Tuple of (horizon, X, y) where horizon is 1-indexed
+        Dynamic exogenous features are read at the time of each row's target,
+        `h - 1` steps after it, from `original_df`. Rows with a null target or
+        null exogenous value are left out.
         """
-        exog_cols = self._dynamic_exog_cols
-        exog_cols_set = set(exog_cols)
-        common_exog_cols, horizon_exog_map = self._split_horizon_exog_cols(
-            exog_cols, self.horizon_features_
-        )
-
-        # Get feature columns (excluding target columns)
-        if self.weight_col is not None:
-            x_cols = [self.weight_col, *self.features_order_]
+        y = prep[f"{self.target_col}{h}"].to_numpy()
+        valid = ~np.isnan(y)
+        exog_cols = set(self._dynamic_exog_cols)
+        exog = [c for c in cols if c in exog_cols]
+        if h == 1 or not exog:
+            X_h = prep[cols]
         else:
-            x_cols = self.features_order_
+            X_h = self._align_exog(prep, original_df, h, cols, exog)
+            for c in exog:
+                valid &= ~ufp.is_nan_or_none(X_h[c]).to_numpy()
+        X_h = ufp.filter_with_mask(X_h, valid)
+        if self.as_numpy:
+            X_h = ufp.to_numpy(X_h)
+        return X_h, y[valid], valid
 
-        # Non-exog feature columns (lags, date features, static)
-        non_exog_cols = [c for c in x_cols if c not in exog_cols]
-        # Build exog lookup dictionary from original_df for efficient lookups
-        # Key: (id, time) -> exog values
-        if exog_cols:
-            # Create a lookup dataframe indexed by (id, time)
-            exog_lookup = original_df[[self.id_col, self.time_col] + exog_cols]
-
-        for h in horizons:
-            h_cols = self._get_cols_for_horizon(
-                h, common_exog_cols, horizon_exog_map, exog_cols
+    def _align_exog(
+        self,
+        prep: DFType,
+        original_df: DFType,
+        h: int,
+        cols: List[str],
+        exog: List[str],
+    ) -> DFType:
+        ids_times = [self.id_col, self.time_col]
+        times = ufp.offset_times(prep[self.time_col], self.freq, h - 1)
+        if isinstance(prep, pl_DataFrame):
+            keys = (
+                prep.select(self.id_col)
+                .with_columns(pl_Series(self.time_col, times))
+                .with_row_index("_row_idx")
             )
-            h_cols_set = set(h_cols)
-            # exog subset for this horizon — used for time-aligned joining and NaN filtering
-            horizon_exog = [c for c in h_cols if c in exog_cols_set]
-            # weight_col lives in x_cols but not in features_order_ (and thus not in
-            # h_cols); keep any x_col that is non-exog (weight, lags, dates, static)
-            # or is an allowed exog for this horizon.
-            x_cols_h = [c for c in x_cols if c not in exog_cols_set or c in h_cols_set]
-
-            # Target column name for this horizon
-            target_col_h = f"{target_col}{h}"
-
-            # Get target for this horizon
-            y_h = prep[target_col_h].to_numpy()
-
-            if h == 0 or not horizon_exog:
-                # No offset needed for horizon 0 or if no exog cols
-                X_h = prep[x_cols_h]
-            else:
-                # Start with the non-exog features from prep
-                X_h = ufp.copy_if_pandas(prep[non_exog_cols], deep=True)
-
-                # Offset timestamps by h to get aligned exogenous features
-                offset_times = ufp.offset_times(prep[self.time_col], self.freq, h)
-
-                # Create lookup dataframe with row index to maintain order
-                if isinstance(prep, pl_DataFrame):
-                    # Polars - use with_row_index()
-                    lookup_df = (
-                        prep[[self.id_col]]
-                        .with_columns(pl_Series("_offset_time", offset_times))
-                        .with_row_index("_row_idx")
-                    )
-                    exog_renamed = exog_lookup.rename({self.time_col: "_offset_time"})
-                    merged = lookup_df.join(
-                        exog_renamed, on=[self.id_col, "_offset_time"], how="left"
-                    )
-                    merged = merged.sort("_row_idx")
-
-                    # Assign exog columns to X_h
-                    for col in horizon_exog:
-                        X_h = X_h.with_columns(merged[col].alias(col))
-                else:
-                    # Pandas
-                    lookup_df = prep[[self.id_col]].copy()
-                    lookup_df["_offset_time"] = offset_times
-                    lookup_df["_row_idx"] = np.arange(len(prep))
-                    exog_renamed = exog_lookup.rename(
-                        columns={self.time_col: "_offset_time"}
-                    )
-                    merged = lookup_df.merge(
-                        exog_renamed, on=[self.id_col, "_offset_time"], how="left"
-                    )
-                    # Sort by original row order
-                    merged = merged.sort_values("_row_idx")
-
-                    # Assign exog columns to X_h
-                    for col in horizon_exog:
-                        X_h[col] = merged[col].values
-
-                # Reorder columns to match x_cols
-                X_h = X_h[x_cols_h]
-
-            # Filter valid rows: rows where any horizon-specific exog is NaN/null
-            # are dropped — they cannot be used for this horizon's model even if
-            # the target itself is valid.
-            valid = ~np.isnan(y_h)
-            if horizon_exog and h > 0:
-                for col in horizon_exog:
-                    valid &= ~ufp.is_nan_or_none(X_h[col]).to_numpy()
-
-            X_h = ufp.filter_with_mask(X_h, valid)
-            y_h = y_h[valid]
-
-            if as_numpy:
-                X_h = ufp.to_numpy(X_h)
-
-            yield h + 1, X_h, y_h
+            aligned = keys.join(
+                original_df.select([*ids_times, *exog]), on=ids_times, how="left"
+            ).sort("_row_idx")
+            X_h = prep.select(cols).with_columns([aligned[c] for c in exog])
+        else:
+            keys = prep[[self.id_col]].assign(**{self.time_col: times})
+            # a left merge keeps the order of `keys`
+            aligned = keys.merge(
+                original_df[[*ids_times, *exog]], on=ids_times, how="left"
+            )
+            # shallow: selecting the columns already copied them
+            X_h = prep[cols].copy(deep=False)
+            for c in exog:
+                X_h[c] = aligned[c].to_numpy()
+        return X_h
 
     def fit_transform(
         self,
@@ -1612,7 +1496,6 @@ class TimeSeries:
         static_features: Optional[List[str]] = None,
         dropna: bool = True,
         keep_last_n: Optional[int] = None,
-        max_horizon: Optional[int] = None,
         horizons: Union[int, List[int], None] = None,
         return_X_y: bool = False,
         as_numpy: bool = False,
@@ -1628,10 +1511,8 @@ class TimeSeries:
         If `keep_last_n` is not None then that number of observations is kept across all series for updates.
 
         Args:
-            max_horizon: Train models for all horizons 1 to max_horizon.
-            horizons: Train models for horizons 1 to `horizons` (int) or only
-                for specific 1-indexed horizons (list). Mutually exclusive with
-                max_horizon.
+            horizons: Build one target per direct model, for horizons 1 to
+                `horizons` (int) or only for specific 1-indexed horizons (list).
             horizon_features: Mapping of 1-indexed horizons to the dynamic
                 exogenous columns each horizon's model uses.
             non_feature_cols: Columns of `data` that aren't passed to the models.
@@ -1639,6 +1520,7 @@ class TimeSeries:
         self.dropna = dropna
         self.as_numpy = as_numpy
         self.horizon_features_ = {} if horizon_features is None else horizon_features
+        self._horizons = _validate_horizons(horizons)
         self._fit(
             df=data,
             id_col=id_col,
@@ -1652,8 +1534,7 @@ class TimeSeries:
         return self._transform(
             df=data,
             dropna=dropna,
-            max_horizon=max_horizon,
-            horizons=horizons,
+            horizons=self._horizons,
             return_X_y=return_X_y,
             as_numpy=as_numpy,
         )
@@ -1667,7 +1548,6 @@ class TimeSeries:
         static_features: Optional[List[str]] = None,
         keep_last_n: Optional[int] = None,
         weight_col: Optional[str] = None,
-        max_horizon: Optional[int] = None,
         horizons: Union[int, List[int], None] = None,
         as_numpy: Optional[bool] = None,
         horizon_features: Optional[Dict[int, List[str]]] = None,
@@ -1693,12 +1573,10 @@ class TimeSeries:
             keep_last_n: Keep only these many records from each serie. When
                 None it's inferred from the transforms, like in `fit_transform`.
             weight_col: Column that contains the sample weights.
-            max_horizon: Horizon the models were trained for (one model per
-                horizon). Leave None for recursive models; when None, any value
-                from a previous fit on this instance is preserved.
-            horizons: Horizons the models were trained for: 1 to `horizons`
-                (int) or specific 1-indexed horizons (list). Mutually exclusive
-                with max_horizon.
+            horizons: Horizons the direct models were trained for: 1 to
+                `horizons` (int) or specific 1-indexed horizons (list). Leave
+                None for recursive models; when None, any value from a previous
+                fit on this instance is preserved.
             as_numpy: Whether prediction passes a numpy array to the model
                 instead of a dataframe. When None, any value from a previous
                 fit is preserved (False for a fresh instance).
@@ -1728,10 +1606,8 @@ class TimeSeries:
         del self._restore_idxs, self._sort_idxs
         # a None argument keeps the value from a previous fit (e.g. an unpickled
         # instance being re-warmed); a fresh instance has the class defaults
-        if max_horizon is not None or horizons is not None:
-            self._horizons, self.max_horizon = _validate_horizon_params(
-                max_horizon, horizons
-            )
+        if horizons is not None:
+            self._horizons = _validate_horizons(horizons)
         if as_numpy is not None:
             self.as_numpy = as_numpy
         if horizon_features is not None:
@@ -1757,12 +1633,7 @@ class TimeSeries:
             horizon_features=copy.deepcopy(self.horizon_features_),
         )
         if self._horizons is not None:
-            # back to 1-indexed; `_validate_horizon_params` maps this to the
-            # same (_horizons, max_horizon) pair for both flavours of fit
-            settings["horizons"] = [h + 1 for h in self._horizons]
-        elif self.max_horizon is not None:
-            # instances fit before sparse horizons existed only carry max_horizon
-            settings["max_horizon"] = self.max_horizon
+            settings["horizons"] = list(self._horizons)
         return settings
 
     def _clone_cold(self) -> "TimeSeries":
@@ -1944,14 +1815,14 @@ class TimeSeries:
         )
         return df
 
-    def _current_step_rows(self, X_df):
-        """One row per series from ``X_df`` for the current horizon step (``self._h``)."""
+    def _current_step_rows(self, X_df, step: int):
+        """One row per series from ``X_df`` for the 0-indexed ``step``."""
         n_series = len(self.uids)
         h = X_df.shape[0] // n_series
-        rows = np.arange(self._h, X_df.shape[0], h)
+        rows = np.arange(step, X_df.shape[0], h)
         return ufp.drop_index_if_pandas(ufp.take_rows(X_df, rows))
 
-    def _update_partition_assignments(self, X_df):
+    def _update_partition_assignments(self, X_df, step: int):
         """Re-bucket every series for the current step from its dynamic keys.
 
         Returns the sliced ``X_row`` (one row per series for this step) so
@@ -1964,40 +1835,38 @@ class TimeSeries:
             if all(c in statics for c in key):
                 continue
             if X_row is None and X_df is not None:
-                X_row = self._current_step_rows(X_df)
+                X_row = self._current_step_rows(X_df, step)
             keys = self._key_values(key, X_row)
             assert state.bucket_uniques is not None
             state.set_series_bucket_id(lookup(keys, state.bucket_uniques))
         return X_row
 
-    def _get_features_for_next_step(self, X_df=None):
-        new_x, X_row = self._next_step_base(X_df)
-        new_x = self._finish_step_features(new_x, X_df, X_row)
-        self._h += 1
-        return new_x
+    def _get_features_for_next_step(self, X_df=None, step: int = 0):
+        new_x, X_row = self._next_step_base(X_df, step)
+        return self._finish_step_features(new_x, X_df, step, X_row)
 
-    def _next_step_base(self, X_df=None):
+    def _next_step_base(self, X_df=None, step: int = 0):
         """Statics plus the lag, date and pooled features of the next step.
 
-        Pooled dynamic keys are read from ``X_df`` at step ``self._h``. Also
-        returns that ``X_row`` when it was sliced (``None`` otherwise).
+        Pooled dynamic keys are read from ``X_df`` at the 0-indexed ``step``.
+        Also returns that ``X_row`` when it was sliced (``None`` otherwise).
         """
-        X_row = self._update_partition_assignments(X_df)
+        X_row = self._update_partition_assignments(X_df, step)
         # same frame _update_features builds, but with the statics trimmed to
         # model features (_statics_keep) so columns dropped by the
         # features_order_ selection below aren't carried through every step
         features_df = self._compute_features_df()
         return ufp.horizontal_concat([self._statics_keep, features_df]), X_row
 
-    def _finish_step_features(self, new_x, X_df=None, X_row=None):
-        """Append ``X_df``'s rows for step ``self._h`` and order like training."""
+    def _finish_step_features(self, new_x, X_df=None, step: int = 0, X_row=None):
+        """Append ``X_df``'s rows for the 0-indexed ``step`` and order like training."""
         # statics were scanned in _predict_setup and computed features while
         # building them in _update_features; assembled here in new_x column
         # order (statics, features, X_row) so the warning matches a full scan
         cols_with_nulls = self._static_null_cols + self._feature_null_cols
         if X_df is not None:
             if X_row is None:
-                X_row = self._current_step_rows(X_df)
+                X_row = self._current_step_rows(X_df, step)
             if self._xdf_null_cols is None:
                 # X_df is fixed for the whole predict; scan it once so the
                 # common no-nulls case skips the per-step check entirely
@@ -2049,7 +1918,6 @@ class TimeSeries:
             self.curr_dates = self.last_dates.copy()
         self.test_dates: List[Union[pd.Index, pl_Series]] = []
         self.y_pred = []
-        self._h = 0
         # Null-diagnostic state for _get_features_for_next_step. Statics are
         # fixed for the whole predict, so scan them once here (boundary)
         # instead of once per horizon step (hot loop).
@@ -2095,8 +1963,8 @@ class TimeSeries:
         for i, (name, model) in enumerate(models.items()):
             with self._backup(), model_span(name, model) as span:
                 self._predict_setup()
-                for _ in range(horizon):
-                    new_x = self._get_features_for_next_step(X_df)
+                for step in range(horizon):
+                    new_x = self._get_features_for_next_step(X_df, step)
                     if before_predict_callback is not None:
                         new_x = before_predict_callback(new_x)
                     model_x = new_x
@@ -2127,73 +1995,34 @@ class TimeSeries:
         X_df: Optional[DFType] = None,
         model_span: Callable[[str, Any], ContextManager[_SpanResult]] = _no_model_span,
     ) -> DFType:
-        assert self.max_horizon is not None
-        if horizon > self.max_horizon:
+        assert self._horizons is not None
+        if horizon > self._horizons[-1]:
             raise ValueError(
-                f"h must be at most the largest trained horizon ({self.max_horizon})"
+                f"h must be at most the largest trained horizon ({self._horizons[-1]})"
             )
-
-        # Determine horizons to predict based on _horizons (sparse) or all up to horizon
-        internal_horizons = self._horizons
-
-        # Check if horizons are sparse (not a contiguous range from 0)
-        full_range = list(range(self.max_horizon))
-        is_sparse = internal_horizons is not None and internal_horizons != full_range
-
-        if is_sparse:
-            # Sparse horizons: filter to those <= requested horizon (0-indexed)
-            assert internal_horizons is not None  # mypy: guaranteed by is_sparse check
-            horizons_to_predict = [h for h in internal_horizons if h < horizon]
-            if not horizons_to_predict:
-                raise ValueError(
-                    f"No trained horizons available for prediction up to h={horizon}. "
-                    f"Trained horizons (1-indexed): {[h + 1 for h in internal_horizons]}"
-                )
-            output_horizon = len(horizons_to_predict)
-        else:
-            # Full horizons: predict all from 0 to horizon-1
-            horizons_to_predict = list(range(horizon))
-            output_horizon = horizon
+        steps = [h for h in self._horizons if h <= horizon]
+        if not steps:
+            raise ValueError(
+                f"No trained horizons available for prediction up to h={horizon}. "
+                f"Trained horizons: {self._horizons}"
+            )
 
         self._predict_setup()
-        uids = self._get_future_ids(output_horizon)
-
-        if is_sparse:
-            # h is 0-indexed, so step h is h + 1 periods after the last date
-            dates = _series_major(
-                [
-                    ufp.offset_times(self.curr_dates, self.freq, h + 1)
-                    for h in horizons_to_predict
-                ]
-            )
-            if isinstance(self.curr_dates, pl_Series):
-                df_constructor = pl_DataFrame
-            else:
-                df_constructor = pd.DataFrame
-        else:
-            # Original behavior: generate contiguous date range
-            starts = ufp.offset_times(self.curr_dates, self.freq, 1)
-            dates = ufp.time_ranges(starts, self.freq, periods=horizon)
-            if isinstance(self.curr_dates, pl_Series):
-                df_constructor = pl_DataFrame
-            else:
-                df_constructor = pd.DataFrame
-
-        result = df_constructor({self.id_col: uids, self.time_col: dates})
-        exog_cols = self._dynamic_exog_cols
-        common_exog_cols, horizon_exog_map = self._split_horizon_exog_cols(
-            exog_cols, self.horizon_features_
+        uids = self._get_future_ids(len(steps))
+        dates = _series_major(
+            [ufp.offset_times(self.curr_dates, self.freq, h) for h in steps]
         )
-        feature_idx = {c: i for i, c in enumerate(self.features_order_)}
-        horizon_feature_indices = {}
+        if isinstance(self.curr_dates, pl_Series):
+            result = pl_DataFrame({self.id_col: uids, self.time_col: dates})
+        else:
+            result = pd.DataFrame({self.id_col: uids, self.time_col: dates})
         if self.horizon_features_:
-            for h in horizons_to_predict:
-                h_cols = self._get_cols_for_horizon(
-                    h, common_exog_cols, horizon_exog_map, exog_cols
-                )
-                horizon_feature_indices[h] = np.array(
-                    [feature_idx[c] for c in h_cols], dtype=np.int32
-                )
+            cols_by_h = {h: self._horizon_feature_cols(h) for h in steps}
+            feature_idx = {c: i for i, c in enumerate(self.features_order_)}
+            idxs_by_h = {
+                h: np.array([feature_idx[c] for c in cols], dtype=np.intp)
+                for h, cols in cols_by_h.items()
+            }
 
         # every horizon's model is trained on the forecast origin's lag, date
         # and pooled features (pooled keys from X_df's first step), so compute
@@ -2202,12 +2031,9 @@ class TimeSeries:
             base_x, _ = self._next_step_base(X_df)
         for name, model in models.items():
             with model_span(name, model) as span:
-                predictions = np.empty((len(self.uids), output_horizon))
-
-                for out_idx, h in enumerate(horizons_to_predict):
-                    self._h = h
-                    new_x = self._finish_step_features(base_x, X_df)
-
+                predictions = np.empty((len(self.uids), len(steps)))
+                for out_idx, h in enumerate(steps):
+                    new_x = self._finish_step_features(base_x, X_df, h - 1)
                     if before_predict_callback is not None:
                         if X_df is None:
                             # without X_df new_x can be the shared origin
@@ -2215,19 +2041,13 @@ class TimeSeries:
                             # leak into later horizons and models
                             new_x = copy.copy(new_x)
                         new_x = before_predict_callback(new_x)
-
                     model_x = new_x
                     if self.horizon_features_:
                         if isinstance(new_x, np.ndarray):
-                            col_idx = horizon_feature_indices.get(h)
-                            if col_idx is not None:
-                                model_x = new_x[:, col_idx]
+                            model_x = new_x[:, idxs_by_h[h]]
                         else:
-                            h_cols = self._get_cols_for_horizon(
-                                h, common_exog_cols, horizon_exog_map, exog_cols
-                            )
-                            model_x = new_x[h_cols]
-                    horizon_model = model[h + 1]
+                            model_x = new_x[cols_by_h[h]]
+                    horizon_model = model[h]
                     # sklearn models consume pandas/numpy; native conversion at the model boundary
                     if isinstance(horizon_model, CatBoostRegressor) and isinstance(
                         model_x, pl_DataFrame
@@ -2386,7 +2206,7 @@ class TimeSeries:
                     )
                 else:
                     X_df = None
-            if getattr(self, "max_horizon", None) is None:
+            if self._horizons is None:
                 preds = self._predict_recursive(
                     models=models,
                     horizon=horizon,
