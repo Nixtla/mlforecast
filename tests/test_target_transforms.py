@@ -9,6 +9,7 @@ from sklearn.preprocessing import PowerTransformer
 from utilsforecast.processing import counts_by_id
 
 from mlforecast import MLForecast
+from mlforecast.core import TimeSeries
 from mlforecast.grouped_array import GroupedArray
 from mlforecast.target_transforms import (
     AutoDifferences,
@@ -147,8 +148,30 @@ def test_clone_preserves_subclass(cls, kwargs, setup_series):
     subclass = type(f"My{cls.__name__}", (cls,), {})
     tfm = subclass(**kwargs)
     tfm.fit_transform(ga)
-    assert type(tfm.clone()) is subclass
+    tfm.config = [1]
+    cloned = tfm.clone()
+    assert type(cloned) is subclass
+    cloned.config.append(2)
+    assert tfm.config == [1]
     assert type(tfm.take(np.array([0, 1]))) is subclass
+
+
+def test_time_series_preserves_scaler_subclass_arguments():
+    class ShiftedScaler(LocalStandardScaler):
+        def __init__(self, shift):
+            self.shift = shift
+
+        def fit_transform(self, ga):
+            scaled = super().fit_transform(ga)
+            scaled.data += self.shift
+            return scaled
+
+    scaler = ShiftedScaler(3)
+    ts = TimeSeries(freq=1, target_transforms=[scaler])
+    df = pd.DataFrame({"id": ["a", "a"], "ds": [1, 2], "y": [10.0, 20.0]})
+    ts._fit(df, id_col="id", time_col="ds", target_col="y")
+    np.testing.assert_allclose(ts.ga.data, [2.0, 4.0])
+    assert not hasattr(scaler, "scaler_")
 
 
 def test_clone_global_sklearn_transformer():
@@ -161,7 +184,11 @@ def test_clone_global_sklearn_transformer():
     assert not hasattr(cloned, "transformer_")
     assert cloned.transformer is tfm.transformer
     subclass = type("MyGlobalSklearnTransformer", (GlobalSklearnTransformer,), {})
-    assert type(subclass(PowerTransformer()).clone()) is subclass
+    custom = subclass(PowerTransformer())
+    custom.shift = 3
+    cloned = custom.clone()
+    assert type(cloned) is subclass
+    assert cloned.shift == 3
 
 
 def test_stack(setup_series):
