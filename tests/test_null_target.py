@@ -249,8 +249,67 @@ def test_pooled_skipna_is_a_no_op(two_series, scope, make):
     np.testing.assert_allclose(*outputs, equal_nan=True)
 
 
-@pytest.mark.parametrize("skipna", [None, False, True])
-@pytest.mark.parametrize("scope", [{}, {"global_": True}, {"bucket_by": ["brand"]}])
+POOLED_TFMS = [
+    lambda **kw: RollingMean(2, 1, **kw),
+    lambda **kw: RollingQuantile(0.5, 2, 1, **kw),
+    lambda **kw: SeasonalRollingMean(2, 2, 1, **kw),
+    lambda **kw: ExpandingMean(**kw),
+    lambda **kw: ExponentiallyWeightedMean(0.5, **kw),
+]
+
+
+def test_pooled_explicit_skipna_false_raises_on_single_series():
+    df = pd.DataFrame(
+        {
+            "unique_id": "a",
+            "ds": pd.date_range("2020-01-01", periods=3, freq="D"),
+            "y": [5.0, np.nan, 9.0],
+        }
+    )
+    # the per-series path propagates the missing observation
+    prep = _fcst(lag_transforms={1: [RollingMean(2, 1, skipna=False)]}).preprocess(
+        df, allow_null_target=True, dropna=False
+    )
+    assert np.isnan(prep.iloc[-1, -1])
+    with pytest.raises(ValueError, match="skipna=False isn't supported"):
+        RollingMean(2, min_samples=1, global_=True, skipna=False)
+
+
+@pytest.mark.parametrize("scope", [{"global_": True}, {"bucket_by": ["brand"]}])
+@pytest.mark.parametrize("make", POOLED_TFMS)
+def test_pooled_explicit_skipna_false_raises(scope, make):
+    with pytest.raises(ValueError, match="skipna=False isn't supported"):
+        make(skipna=False, **scope)
+
+
+@pytest.mark.parametrize("scope", [{"global_": True}, {"bucket_by": ["brand"]}])
+@pytest.mark.parametrize("make", POOLED_TFMS)
+def test_pooled_skipna_false_set_after_construction_raises_at_fit(
+    two_series, scope, make
+):
+    tfm = make(**scope).set_params(skipna=False)
+    fcst = _fcst(lag_transforms={1: [tfm]})
+    with pytest.raises(ValueError, match="skipna=False isn't supported"):
+        fcst.preprocess(
+            two_series,
+            allow_null_target=True,
+            dropna=False,
+            non_feature_cols=["brand"],
+        )
+
+
+@pytest.mark.parametrize(
+    "skipna, scope",
+    [
+        (None, {}),
+        (False, {}),
+        (True, {}),
+        (None, {"global_": True}),
+        (True, {"global_": True}),
+        (None, {"bucket_by": ["brand"]}),
+        (True, {"bucket_by": ["brand"]}),
+    ],
+)
 def test_rolling_quantile_passes_a_bool_skipna_to_coreforecast(skipna, scope):
     tfm = RollingQuantile(0.5, 3, 1, skipna=skipna, **scope)._set_core_tfm(1)
     assert tfm._core_tfm.skipna is (skipna is True)

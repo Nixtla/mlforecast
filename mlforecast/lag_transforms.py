@@ -133,6 +133,7 @@ class _BaseLagTransform(BaseEstimator):
                     "time_agg requires a pooled scope: set global_=True or "
                     "bucket_by=[...]."
                 )
+        self._check_pooled_skipna()
         if min_samples == 0 and self._is_pooled:
             _warn(
                 "min_samples=0 with pooled transforms (global_/bucket_by) "
@@ -169,7 +170,17 @@ class _BaseLagTransform(BaseEstimator):
         self._core_tfm = core_cls(lag=lag, **init_args)
         return self
 
+    def _check_pooled_skipna(self) -> None:
+        if self._is_pooled and getattr(self, "skipna", None) is False:
+            raise ValueError(
+                "Pooled transforms (global_/bucket_by) always skip null values, "
+                "so skipna=False isn't supported. Use skipna=None or True, or "
+                "drop global_/bucket_by to propagate the nulls per series."
+            )
+
     def _resolve_skipna(self, allow_null_target: bool) -> None:
+        # also covers a skipna set through `set_params` after construction
+        self._check_pooled_skipna()
         if getattr(self, "skipna", False) is None and not self._is_pooled:
             self._core_tfm.skipna = allow_null_target
 
@@ -410,8 +421,8 @@ class _RollingBase(_BaseLagTransform):
                 without the id column. Defaults to None, which treats each row as an
                 individual pooled sample.
             skipna (bool, optional): Skip null values when computing the statistic.
-                Pooled transforms always skip them. Defaults to None, which follows
-                ``allow_null_target``.
+                Pooled transforms always skip them and don't accept ``skipna=False``.
+                Defaults to None, which follows ``allow_null_target``.
         """
         self.window_size = window_size
         self.min_samples = min_samples
@@ -524,8 +535,8 @@ class _Seasonal_RollingBase(_BaseLagTransform):
                 without the id column. Defaults to None, which treats each row as an
                 individual pooled sample.
             skipna (bool, optional): Skip null values when computing the statistic.
-                Pooled transforms always skip them. Defaults to None, which follows
-                ``allow_null_target``.
+                Pooled transforms always skip them and don't accept ``skipna=False``.
+                Defaults to None, which follows ``allow_null_target``.
         """
         self.season_length = season_length
         self.window_size = window_size
@@ -611,8 +622,8 @@ class _ExpandingBase(_BaseLagTransform):
             without the id column. Defaults to None, which treats each row as an
             individual pooled sample.
         skipna (bool, optional): Skip null values when computing the statistic.
-            Pooled transforms always skip them. Defaults to None, which follows
-            ``allow_null_target``.
+            Pooled transforms always skip them and don't accept ``skipna=False``.
+            Defaults to None, which follows ``allow_null_target``.
     """
 
     def __init__(
@@ -712,8 +723,8 @@ class ExponentiallyWeightedMean(_BaseLagTransform):
             timestamp contributes its bucket aggregate mean exactly once, regardless
             of how many rows aggregated there. ``None`` is not accepted.
         skipna (bool, optional): Skip null values when computing the statistic.
-            Pooled transforms always skip them. Defaults to None, which follows
-            ``allow_null_target``.
+            Pooled transforms always skip them and don't accept ``skipna=False``.
+            Defaults to None, which follows ``allow_null_target``.
     """
 
     _per_series_time_aggs = ("mean",)
