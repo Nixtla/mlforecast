@@ -3956,10 +3956,9 @@ def test_time_agg_sklearn_clone_roundtrip():
 from mlforecast.pooled import get_kernel as _get_kernel  # noqa: E402
 
 
-def _resolve_min_samples(tfm):
+def _resolve_min_samples(tfm, id_col="unique_id"):
     """Effective min_samples, as the pooled kernel resolves it."""
-    kernel = _get_kernel(copy.deepcopy(tfm)._set_core_tfm(1))
-    kernel.id_in_key = "unique_id" in tfm._bucket_cols()
+    kernel = _get_kernel(copy.deepcopy(tfm)._set_core_tfm(1), id_col=id_col)
     return kernel.min_samples()
 
 
@@ -3968,6 +3967,19 @@ def test_min_samples_default_resolution():
     assert _resolve_min_samples(RollingMean(7, global_=True)) == 7
     assert _resolve_min_samples(RollingMean(7, bucket_by=["brand"])) == 7
     assert _resolve_min_samples(RollingMean(7, bucket_by=["unique_id", "promo"])) == 1
+    # without id_col, bucket_by does not treat any column as the series id
+    assert (
+        _resolve_min_samples(
+            RollingMean(7, bucket_by=["unique_id", "promo"]), id_col=None
+        )
+        == 7
+    )
+    assert (
+        _resolve_min_samples(
+            RollingMean(7, bucket_by=["series_id", "promo"]), id_col="series_id"
+        )
+        == 1
+    )
     assert _resolve_min_samples(RollingMean(7, bucket_by=["promo"])) == 7
     assert _resolve_min_samples(RollingMean(7, bucket_by=["brand", "promo"])) == 7
     # explicit values are never overridden
@@ -3991,6 +4003,30 @@ def test_min_samples_default_resolution():
         )
         == 4
     )
+    assert (
+        _resolve_min_samples(
+            RollingQuantile(0.5, window_size=5, bucket_by=["unique_id", "promo"])
+        )
+        == 1
+    )
+    assert _resolve_min_samples(RollingQuantile(0.5, window_size=5, global_=True)) == 5
+    assert (
+        _resolve_min_samples(
+            SeasonalRollingQuantile(
+                0.5, season_length=7, window_size=4, bucket_by=["unique_id", "promo"]
+            )
+        )
+        == 1
+    )
+    assert (
+        _resolve_min_samples(
+            SeasonalRollingQuantile(0.5, season_length=7, window_size=4, global_=True)
+        )
+        == 4
+    )
+    assert _resolve_min_samples(ExpandingMean(global_=True)) == 1
+    assert _resolve_min_samples(ExpandingQuantile(0.5, global_=True)) == 1
+    assert _resolve_min_samples(ExponentiallyWeightedMean(0.5, global_=True)) == 1
 
 
 def _fit_transform_values(engine, df, tfm):
