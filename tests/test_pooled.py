@@ -4009,9 +4009,7 @@ def test_min_samples_default_resolution():
         )
         == 1
     )
-    assert (
-        _resolve_min_samples(RollingQuantile(0.5, window_size=5, global_=True)) == 5
-    )
+    assert _resolve_min_samples(RollingQuantile(0.5, window_size=5, global_=True)) == 5
     assert (
         _resolve_min_samples(
             SeasonalRollingQuantile(

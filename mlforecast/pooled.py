@@ -819,7 +819,8 @@ class _PooledKernel:
     def __init__(self, tfm, id_col: Optional[str] = None):
         self.tfm = tfm
         self.lag = tfm._core_tfm.lag
-        self._min_samples = float(tfm._resolved_min_samples(id_col=id_col))
+        id_in_key = id_col is not None and id_col in tfm._bucket_cols()
+        self._min_samples = float(tfm._resolved_min_samples(id_in_key=id_in_key))
 
     def make_inner(self) -> Dict[str, Any]:
         raise NotImplementedError
@@ -845,6 +846,13 @@ class _PooledKernel:
         return None
 
     def min_samples(self) -> float:
+        if "_min_samples" not in self.__dict__:
+            # kernels saved before ``_min_samples`` existed kept only ``id_in_key``,
+            # and unpickling them doesn't run ``__init__``
+            id_in_key = self.__dict__.get("id_in_key", False)
+            self._min_samples = float(
+                self.tfm._resolved_min_samples(id_in_key=id_in_key)
+            )
         return self._min_samples
 
     def combine(

@@ -97,7 +97,7 @@ class _BaseLagTransform(BaseEstimator):
             return "the transform with min_samples=1 and without bucket_by"
         return "the transform without bucket_by"
 
-    def _resolved_min_samples(self, id_col: Optional[str] = None) -> int:  # noqa: ARG002
+    def _resolved_min_samples(self, id_in_key: bool = False) -> int:  # noqa: ARG002
         """Effective minimum observations for pooled evaluation."""
         return 1
 
@@ -427,12 +427,12 @@ class _RollingBase(_BaseLagTransform):
         self.min_samples = min_samples
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
 
-    def _resolved_min_samples(self, id_col: Optional[str] = None) -> int:
+    def _resolved_min_samples(self, id_in_key: bool = False) -> int:
         if self.min_samples is not None:
             return self.min_samples
         # a bucket keyed by the id holds a single series, so requiring a full
         # window of observations would blank out most of the partition
-        if id_col is not None and id_col in self._bucket_cols():
+        if id_in_key:
             return 1
         return self.window_size
 
@@ -543,12 +543,12 @@ class _Seasonal_RollingBase(_BaseLagTransform):
         self.min_samples = min_samples
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
 
-    def _resolved_min_samples(self, id_col: Optional[str] = None) -> int:
+    def _resolved_min_samples(self, id_in_key: bool = False) -> int:
         if self.min_samples is not None:
             return self.min_samples
         # a bucket keyed by the id holds a single series, so requiring a full
         # window of observations would blank out most of the partition
-        if id_col is not None and id_col in self._bucket_cols():
+        if id_in_key:
             return 1
         return self.window_size
 

@@ -223,6 +223,48 @@ def test_min_samples_default_with_id_in_key():
     assert kernels[("promo",)].min_samples() == 3
 
 
+def test_predict_with_kernels_saved_before_min_samples(tmp_path):
+    df = _panel()
+    fcst = MLForecast(
+        models=[HistGradientBoostingRegressor(max_iter=5)],
+        freq=1,
+        lags=[1],
+        lag_transforms={
+            1: [
+                RollingMean(3, bucket_by=["unique_id", "promo"]),
+                RollingMean(3, bucket_by=["promo"]),
+                SeasonalRollingMean(2, 2, bucket_by=["promo"]),
+                ExpandingMean(bucket_by=["promo"]),
+            ]
+        },
+    )
+    fcst.fit(df, static_features=["brand"], dropna=False)
+    X_df = _future(df, 3)
+    expected = fcst.predict(3, X_df=X_df)
+
+    def min_samples(ts):
+        return [
+            leaf._pooled_kernel.min_samples()
+            for leaves in ts._get_pooled_tfms().values()
+            for leaf in leaves
+        ]
+
+    expected_min_samples = min_samples(fcst.ts)
+    path = tmp_path / "ts.pkl"
+    fcst.ts.save(path)
+    fcst.ts = TimeSeries.load(path)
+    # put each kernel in its pre-refactor state: no _min_samples, only id_in_key
+    for key, leaves in fcst.ts._get_pooled_tfms().items():
+        for leaf in leaves:
+            del leaf._pooled_kernel._min_samples
+            leaf._pooled_kernel.id_in_key = "unique_id" in key
+    fcst.ts.save(path)
+    fcst.ts = TimeSeries.load(path)
+
+    assert min_samples(fcst.ts) == expected_min_samples
+    pd.testing.assert_frame_equal(fcst.predict(3, X_df=X_df), expected)
+
+
 @pytest.mark.parametrize("static", [True, False])
 def test_ewm_warning_only_with_dynamic_key(static):
     kwargs = {"static_features": ["brand"]} if static else {}
