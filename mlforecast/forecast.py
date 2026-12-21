@@ -2213,7 +2213,16 @@ class MLForecast:
                 intervals = cloudpickle.load(f)
         except FileNotFoundError:
             intervals = {}
-        if "train_ends" not in intervals:
+        calibration = intervals.get("calibration")
+        transfer = intervals.get("transfer")
+        result = transfer.result if transfer is not None else None
+        # Older artifacts already stored train_ends, but stored conformity scores
+        # as dataframes instead of signed residual arrays.
+        if (
+            "train_ends" not in intervals
+            or (calibration is not None and not hasattr(calibration, "residuals"))
+            or (result is not None and not hasattr(result, "residuals"))
+        ):
             raise ValueError(
                 f"{path} was saved by an older version of mlforecast. Refit the "
                 "model and save it again."
@@ -2223,9 +2232,9 @@ class MLForecast:
             models=models,
             models_=models,
             prediction_intervals=intervals["settings"],
-            calibration=intervals["calibration"],
+            calibration=calibration,
             train_ends=intervals["train_ends"],
-            transfer_=intervals["transfer"],
+            transfer_=transfer,
         )
 
     def update(self, df: DataFrame, validate_new_data: bool = False) -> None:
