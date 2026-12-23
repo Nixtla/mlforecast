@@ -25,7 +25,11 @@ from mlforecast.lag_transforms import (
     RollingMean,
 )
 from mlforecast.lgb_cv import LightGBMCV
-from mlforecast.target_transforms import Differences, LocalStandardScaler
+from mlforecast.target_transforms import (
+    AutoDifferences,
+    Differences,
+    LocalStandardScaler,
+)
 from mlforecast.utils import (
     PredictionIntervals,
     Recalibration,
@@ -1115,6 +1119,68 @@ def test_transforms_inverted_when_series_dropped():
         full["y_fitted"].values,
         full["y_orig"].values,
     )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("tfm", [LocalStandardScaler(), Differences([1])])
+@pytest.mark.parametrize("cv", [False, True])
+def test_transforms_inverted_when_series_missing_in_horizon(engine, tfm, cv):
+    """A series can be too short to have fitted values for the later horizons."""
+    window = 4 if cv else 0
+    df = pd.concat(
+        [
+            pd.DataFrame({"unique_id": uid, "ds": range(n), "y": np.arange(n) % 7.0})
+            for uid, n in [("a", 4 + window), ("b", 40), ("c", 41)]
+        ],
+        ignore_index=True,
+    )
+    train = pl.from_pandas(df) if engine == "polars" else df
+    fcst = MLForecast(LinearRegression(), freq=1, lags=[1], target_transforms=[tfm])
+    if cv:
+        fcst.cross_validation(train, n_windows=1, h=4, max_horizon=4, fitted=True)
+        fitted = fcst.cross_validation_fitted_values()
+    else:
+        fcst.fit(train, max_horizon=4, fitted=True)
+        fitted = ufp.vertical_concat(
+            [fcst.forecast_fitted_values(h=h) for h in range(1, 5)]
+        )
+    if engine == "polars":
+        fitted = fitted.to_pandas()
+    assert set(fitted.loc[fitted["h"] == 1, "unique_id"]) == {"a", "b", "c"}
+    assert set(fitted.loc[fitted["h"] == 4, "unique_id"]) == {"b", "c"}
+    # the times are those of the first step
+    fitted["ds"] += fitted["h"] - 1
+    full = fitted.merge(df, on=["unique_id", "ds"], suffixes=("_fitted", "_orig"))
+    assert len(full) == len(fitted)
+    np.testing.assert_allclose(full["y_fitted"], full["y_orig"], atol=1e-10)
+
+
+def test_auto_differences_inverted_when_series_missing_in_horizon():
+    """The series left in the later horizons can need fewer differences."""
+    noise = np.random.default_rng(0).random(40)
+    trend = np.arange(40.0)
+    series = {"a": 3 * trend[:8] ** 2, "b": 2 * trend + noise, "c": 3 * trend + noise}
+    df = pd.concat(
+        [
+            pd.DataFrame({"unique_id": uid, "ds": range(y.size), "y": y})
+            for uid, y in series.items()
+        ],
+        ignore_index=True,
+    )
+    fcst = MLForecast(
+        LinearRegression(), freq=1, lags=[1], target_transforms=[AutoDifferences(2)]
+    )
+    fcst.fit(df, max_horizon=7, fitted=True)
+    np.testing.assert_array_equal(
+        fcst.ts.target_transforms[0].scaler_.diffs_, [2, 1, 1]
+    )
+    fitted = pd.concat([fcst.forecast_fitted_values(h=h) for h in range(1, 8)])
+    assert set(fitted.loc[fitted["h"] == 7, "unique_id"]) == {"b", "c"}
+    # the times are those of the first step
+    fitted["ds"] += fitted["h"] - 1
+    full = fitted.merge(df, on=["unique_id", "ds"], suffixes=("_fitted", "_orig"))
+    assert len(full) == len(fitted)
+    np.testing.assert_allclose(full["y_fitted"], full["y_orig"], atol=1e-10)
 
 
 # save & load
