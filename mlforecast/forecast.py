@@ -903,12 +903,14 @@ class MLForecast:
             id_counts = ufp.counts_by_id(df, self.ts.id_col)
             sizes = id_counts["counts"].to_numpy().astype(np.int64)
             indptr = np.append(0, sizes.cumsum())
+            # with direct models a series may not have rows for the later horizons
+            present = ufp.is_in(self.ts.uids, id_counts[self.ts.id_col])
+            idxs = np.where(present)[0]
+            if self.ts._dropped_series is not None:
+                idxs = np.setdiff1d(idxs, self.ts._dropped_series)
         for tfm in self.ts.target_transforms[::-1]:
             if isinstance(tfm, _BaseGroupedArrayTargetTransform):
-                if self.ts._dropped_series is not None:
-                    idxs = np.delete(
-                        np.arange(self.ts.ga.n_groups), self.ts._dropped_series
-                    )
+                if idxs.size < self.ts.ga.n_groups:
                     tfm = tfm.take(idxs)
                 for col in model_cols:
                     ga = GroupedArray(df[col].to_numpy(), indptr)

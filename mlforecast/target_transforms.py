@@ -333,6 +333,10 @@ class AutoDifferences(_BaseGroupedArrayTargetTransform):
             out.fitted_ = []
             out.fitted_indptr_ = None
         else:
+            sizes = np.diff(self.fitted_indptr_)[idxs]
+            out.fitted_indptr_ = np.append(0, sizes.cumsum())
+            # the remaining series may need fewer differences
+            n_steps = len(out._diffs_per_step(out.fitted_indptr_.dtype))
             out.fitted_ = [
                 np.hstack(
                     [
@@ -340,10 +344,8 @@ class AutoDifferences(_BaseGroupedArrayTargetTransform):
                         for i in idxs
                     ]
                 )
-                for data in self.fitted_
+                for data in self.fitted_[:n_steps]
             ]
-            sizes = np.diff(self.fitted_indptr_)[idxs]
-            out.fitted_indptr_ = np.append(0, sizes.cumsum())
         return out
 
 
