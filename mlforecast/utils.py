@@ -142,4 +142,5 @@ def generate_prices_for_series(
 
 class _ShortSeriesException(Exception):
     def __init__(self, idxs):
+        super().__init__(idxs)
         self.idxs = idxs

@@ -2231,12 +2231,93 @@ def test_dropped_series(ordered):
 
 
 # short series exception
-def test_short_series_exception():
-    series = generate_daily_series(2, min_length=5, max_length=15)
-    ts = TimeSeries(freq="D", lags=[1], target_transforms=[Differences([20])])
-    with pytest.raises(Exception) as exec:
-        (ts.fit_transform(series, "unique_id", "ds", "y"),)
-    assert "are too short for the 'Differences' transformation" in str(exec.value)
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_short_series_exception(engine):
+    freq = "D" if engine == "pandas" else "1d"
+    series = generate_daily_series(2, min_length=5, max_length=15, engine=engine)
+    ts = TimeSeries(freq=freq, lags=[1], target_transforms=[Differences([20])])
+    with pytest.raises(ValueError) as exc_info:
+        ts.fit_transform(series, "unique_id", "ds", "y")
+    assert (
+        str(exc_info.value)
+        == "The following series are too short for the 'Differences' transformation: ['id_0', 'id_1']."
+    )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("id_dtype", ["str", "int", "cat", "enum"])
+def test_short_series_exception_mixed_lengths_and_dtypes(engine, id_dtype):
+    short_vals = [1.0, 2.0, 3.0]
+    long_vals = [float(i) for i in range(10)]
+    if id_dtype == "int":
+        ids = [10] * len(short_vals) + [20] * len(long_vals)
+        expected_uids = "[10]"
+    else:
+        ids = ["s_short"] * len(short_vals) + ["s_long"] * len(long_vals)
+        expected_uids = "['s_short']"
+    rows = {
+        "unique_id": ids,
+        "ds": list(range(len(short_vals))) + list(range(len(long_vals))),
+        "y": short_vals + long_vals,
+    }
+    if engine == "polars":
+        df = pl.DataFrame(rows)
+        if id_dtype == "cat":
+            df = df.with_columns(pl.col("unique_id").cast(pl.Categorical))
+        elif id_dtype == "enum":
+            df = df.with_columns(
+                pl.col("unique_id").cast(pl.Enum(["s_short", "s_long"]))
+            )
+    else:
+        df = pd.DataFrame(rows)
+        if id_dtype == "cat":
+            df["unique_id"] = df["unique_id"].astype("category")
+        elif id_dtype == "enum":
+            df["unique_id"] = df["unique_id"].astype(
+                pd.CategoricalDtype(["s_short", "s_long"], ordered=True)
+            )
+    ts = TimeSeries(freq=1, lags=[1], target_transforms=[Differences([5])])
+    with pytest.raises(ValueError) as exc_info:
+        ts.fit_transform(df, "unique_id", "ds", "y")
+    assert (
+        str(exc_info.value)
+        == f"The following series are too short for the 'Differences' transformation: {expected_uids}."
+    )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("method", ["fit", "preprocess", "history_warmup"])
+def test_mlforecast_short_series_exception(engine, method):
+    from mlforecast.forecast import MLForecast
+
+    freq = "D" if engine == "pandas" else "1d"
+    series = generate_daily_series(2, min_length=5, max_length=10, engine=engine)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq=freq,
+        lags=[1],
+        target_transforms=[Differences([15])],
+    )
+    with pytest.raises(ValueError) as exc_info:
+        getattr(fcst, method)(series)
+    assert (
+        str(exc_info.value)
+        == "The following series are too short for the 'Differences' transformation: ['id_0', 'id_1']."
+    )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_short_series_exception_many_series_truncates_repr(engine):
+    freq = "D" if engine == "pandas" else "1d"
+    series = generate_daily_series(8, min_length=5, max_length=10, engine=engine)
+    ts = TimeSeries(freq=freq, lags=[1], target_transforms=[Differences([15])])
+    with pytest.raises(ValueError) as exc_info:
+        ts.fit_transform(series, "unique_id", "ds", "y")
+    assert (
+        str(exc_info.value)
+        == "The following series are too short for the 'Differences' transformation: "
+        "['id_0', 'id_1', 'id_2', 'id_3', 'id_4', 'id_5', ...]."
+    )
 
 
 # test predict

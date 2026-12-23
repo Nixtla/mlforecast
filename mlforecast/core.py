@@ -1007,7 +1007,7 @@ class TimeSeries:
                         ga = tfm.fit_transform(ga)
                     except _ShortSeriesException as exc:
                         tfm_name = tfm.__class__.__name__
-                        uids = reprlib.repr(list(self.uids[exc.args]))
+                        uids = reprlib.repr(list(self.uids[exc.idxs]))
                         raise ValueError(
                             f"The following series are too short for the '{tfm_name}' transformation: {uids}."
                         ) from None
