@@ -349,7 +349,7 @@ def test_automlforecast_refit_false_with_grouped_expanding_mean(
     def fit_config(trial):  # noqa: ARG001
         return {
             "static_features": ["cat_code"],
-            "max_horizon": 2,
+            "horizons": 2,
         }
 
     def model_config(trial):  # noqa: ARG001

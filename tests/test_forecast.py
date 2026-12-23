@@ -118,9 +118,9 @@ def test_fitted_target(fcst2, setup_forecast_data):
         train_restored["y_actual"].values,
     )
 
-    # check fitted + max_horizon
+    # check fitted + direct models
     max_horizon = 7
-    fcst2.fit(train, fitted=True, max_horizon=max_horizon)
+    fcst2.fit(train, fitted=True, horizons=max_horizon)
     default_direct_fitted_values = fcst2.forecast_fitted_values()
     assert default_direct_fitted_values["h"].eq(1).all()
     max_horizon_fitted_values = pd.concat(
@@ -130,7 +130,7 @@ def test_fitted_target(fcst2, setup_forecast_data):
         ],
         ignore_index=True,
     )
-    # h is 1 to max_horizon
+    # h is 1 to the largest horizon
     np.testing.assert_equal(
         np.sort(max_horizon_fitted_values["h"].unique()),
         np.arange(1, max_horizon + 1),
@@ -353,7 +353,7 @@ def test_direct_forecast_fitted_values_h_filter():
         freq="D",
         lags=[1, 7],
     )
-    fcst.fit(df, fitted=True, max_horizon=3, static_features=[])
+    fcst.fit(df, fitted=True, horizons=3, static_features=[])
 
     fitted_default = fcst.forecast_fitted_values()
     fitted_h2 = fcst.forecast_fitted_values(h=2)
@@ -372,7 +372,7 @@ def test_direct_forecast_fitted_values_requires_h_metadata():
         freq="D",
         lags=[1, 7],
     )
-    fcst.fit(df, fitted=True, max_horizon=3, static_features=[])
+    fcst.fit(df, fitted=True, horizons=3, static_features=[])
     fcst.fcst_fitted_values_ = fcst.fcst_fitted_values_.drop(columns=["h"])
 
     with pytest.raises(ValueError, match="missing horizon information"):
@@ -464,7 +464,7 @@ def test_intervals_multioutput(setup_forecast_data, fcst):
     max_horizon = 24
     _ = fcst.fit(
         train,
-        max_horizon=max_horizon,
+        horizons=max_horizon,
         prediction_intervals=PredictionIntervals(h=max_horizon),
     )
     individual_preds = fcst.predict(max_horizon)
@@ -480,7 +480,7 @@ def test_intervals_multioutput(setup_forecast_data, fcst):
     )
 
 
-# check for bad max_horizon & models_ states before predict
+# check for bad horizons & models_ states before predict
 def test_bad_max_horizon(setup_forecast_data):
     df, *_ = setup_forecast_data
     fcst = MLForecast(
@@ -488,14 +488,14 @@ def test_bad_max_horizon(setup_forecast_data):
         freq=1,
         lags=[12],
     )
-    fcst.fit(df, max_horizon=2)
-    fcst.preprocess(df, max_horizon=None)
+    fcst.fit(df, horizons=2)
+    fcst.preprocess(df, horizons=None)
     with pytest.raises(ValueError) as exec:
         fcst.predict(1)
     assert "Found one model per horizon" in str(exec.value)
 
-    fcst.fit(df, max_horizon=None)
-    fcst.preprocess(df, max_horizon=2)
+    fcst.fit(df, horizons=None)
+    fcst.preprocess(df, horizons=2)
     with pytest.raises(ValueError) as exec:
         fcst.predict(1)
     assert "Found a single model for all horizons" in str(exec.value)
@@ -526,14 +526,14 @@ def test_fitted_max_horizon(setup_forecast_data):
         train_with_cv_fitted_values["y"].values,
     )
 
-    # test with max_horizon
+    # test with direct models
     _ = fcst2.cross_validation(
         train,
         n_windows=2,
         h=2,
         fitted=True,
         refit=False,
-        max_horizon=2,
+        horizons=2,
     )
     max_horizon_fitted_cv_results = fcst2.cross_validation_fitted_values()
     pd.testing.assert_frame_equal(
@@ -677,7 +677,7 @@ def test_cv_refit_false_with_grouped_expanding_mean(
         h=2,
         static_features=["cat_code"],
         refit=False,
-        max_horizon=max_horizon,
+        horizons=max_horizon,
     )
 
     assert not cv.empty
@@ -714,7 +714,7 @@ def test_model_per_horizon(setup_forecast_data, fcst):
         n_windows=2,
         h=horizon,
         step_size=horizon,
-        max_horizon=horizon,
+        horizons=horizon,
     )
 
     cv_results = fcst.cross_validation(
@@ -744,7 +744,7 @@ def test_model_per_horizon_with_prediction_intervals(setup_forecast_data, fcst):
         n_windows=2,
         h=horizon,
         step_size=horizon,
-        max_horizon=horizon,
+        horizons=horizon,
         prediction_intervals=PredictionIntervals(n_windows=2, h=horizon),
         level=[80, 90],
     )
@@ -1015,7 +1015,7 @@ def test_polars_pandas_compatibility(polars_pandas_test_data, max_horizon, as_nu
     fcst_pl = MLForecast(**data["cfg_pl"])
     fcst_pl.fit(
         data["series_pl"],
-        max_horizon=max_horizon,
+        horizons=max_horizon,
         as_numpy=as_numpy,
         **data["fit_kwargs"],
     )
@@ -1039,7 +1039,7 @@ def test_polars_pandas_compatibility(polars_pandas_test_data, max_horizon, as_nu
     fcst_pd = MLForecast(**data["cfg_pd"])
     fcst_pd.fit(
         data["series_pd"],
-        max_horizon=max_horizon,
+        horizons=max_horizon,
         as_numpy=as_numpy,
         **data["fit_kwargs"],
     )
@@ -1144,7 +1144,7 @@ def test_direct_approach_partial_x_df_raises():
     freq = "D"
     train, future = time_features(series, freq=freq, features=["day"], h=h)
     fcst = MLForecast(models=[LinearRegression()], freq=freq)
-    fcst.fit(train, max_horizon=h, static_features=[])
+    fcst.fit(train, horizons=h, static_features=[])
     preds = fcst.predict(h=h, X_df=future)
     assert preds.shape[0] == len(series["unique_id"].unique()) * h
     X_df_one = future.groupby("unique_id", observed=True).head(1)
@@ -1188,7 +1188,7 @@ def test_direct_forecasting_exogenous_alignment():
         lags=[1],
         date_features=["month"],
     )
-    fcst.fit(train, static_features=["static_0"], max_horizon=H)
+    fcst.fit(train, static_features=["static_0"], horizons=H)
 
     preds_correct = fcst.predict(h=H, X_df=test_X_df)
     preds_zeros = fcst.predict(h=H, X_df=test_X_df_zeros)
@@ -1229,12 +1229,12 @@ def test_direct_forecasting_perfect_exogenous_fit():
         }
     )
 
-    # Fit with max_horizon to enable direct forecasting
+    # Fit with horizons to enable direct forecasting
     fcst = MLForecast(
         models=[LinearRegression()],
         freq=1,
     )
-    fcst.fit(df, static_features=[], max_horizon=H)
+    fcst.fit(df, static_features=[], horizons=H)
 
     # Predict using exogenous features
     individual_preds = fcst.predict(h=H, X_df=test_df)
@@ -1261,7 +1261,7 @@ def test_direct_forecasting_uses_origin_features_for_every_horizon():
         lag_transforms={1: [ExpandingMean()]},
         date_features=["dayofweek"],
     )
-    fcst.fit(df, max_horizon=3)
+    fcst.fit(df, horizons=3)
     seen = []
 
     def capture(X):
@@ -1276,12 +1276,12 @@ def test_direct_forecasting_uses_origin_features_for_every_horizon():
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 @pytest.mark.parametrize(
-    "horizons_kw",
-    [{"max_horizon": 4}, {"horizons": [1, 3, 4]}, {"horizons": [2, 4]}],
+    "horizons",
+    [4, [1, 3, 4], [2, 4]],
 )
 @pytest.mark.parametrize("pooled", [False, True])
 def test_direct_forecasting_features_match_training_origin_row(
-    engine, horizons_kw, pooled
+    engine, horizons, pooled
 ):
     # training builds horizon h's row from the origin's lag, date and pooled
     # features (pooled buckets keyed on the origin's promo) and reads only the
@@ -1330,15 +1330,15 @@ def test_direct_forecasting_features_match_training_origin_row(
     train = ufp.filter_with_mask(full, ~is_future)
     X_df = ufp.drop_columns(ufp.filter_with_mask(full, is_future), ["y"])
     fcst = make()
-    fcst.fit(train, static_features=[], **horizons_kw)
+    fcst.fit(train, static_features=[], horizons=horizons)
     seen = []
     fcst.predict(H, X_df=X_df, before_predict_callback=lambda X: seen.append(X) or X)
 
-    prep = make().preprocess(full, static_features=[], dropna=False, **horizons_kw)
+    prep = make().preprocess(full, static_features=[], dropna=False, horizons=horizons)
     if engine == "polars":
         prep, X_df = prep.to_pandas(), X_df.to_pandas()
     origin_rows = prep[prep["ds"] == origin].reset_index(drop=True)
-    steps = [h - 1 for h in horizons_kw.get("horizons", range(1, H + 1))]
+    steps = [h - 1 for h in sorted(fcst.models_["LinearRegression"])]
     assert len(seen) == len(steps)
     for h, X in zip(steps, seen):
         if engine == "polars":
@@ -1365,7 +1365,7 @@ def test_direct_forecasting_in_place_callback_does_not_leak(as_numpy):
         lags=[1, 2],
         lag_transforms={1: [ExpandingMean()]},
     )
-    fcst.fit(df, static_features=["static_0"], max_horizon=3, as_numpy=as_numpy)
+    fcst.fit(df, static_features=["static_0"], horizons=3, as_numpy=as_numpy)
     clean = []
     fcst.predict(3, before_predict_callback=lambda X: clean.append(np.array(X)) or X)
 
@@ -1456,8 +1456,8 @@ def test_direct_forecasting_perfect_exogenous_fit_with_horizons(horizons):
 
     # Verify correct number of models trained
     assert len(fcst.models_["LinearRegression"]) == len(horizons)
-    # Models should be stored with 0-indexed keys
-    expected_keys = {h - 1 for h in horizons}
+    # Models are keyed by 1-indexed horizon
+    expected_keys = set(horizons)
     assert set(fcst.models_["LinearRegression"].keys()) == expected_keys
 
     # Predict using exogenous features
@@ -1485,11 +1485,11 @@ def test_direct_forecasting_perfect_exogenous_fit_with_horizons(horizons):
     )
 
 
-def test_direct_forecasting_perfect_exogenous_fit_horizons_vs_max_horizon():
-    """Test that horizons=[1,2,3] produces identical results to max_horizon=3.
+def test_direct_forecasting_perfect_exogenous_fit_horizons_list_vs_int():
+    """Test that horizons=[1,2,3] produces identical results to horizons=3.
 
-    This validates that the new horizons parameter, when given contiguous horizons,
-    produces the same predictions as the equivalent max_horizon parameter.
+    This validates that a list of contiguous horizons produces the same
+    predictions as the equivalent int.
     """
     last_train_ds = 10
     H = 5
@@ -1513,9 +1513,9 @@ def test_direct_forecasting_perfect_exogenous_fit_horizons_vs_max_horizon():
         }
     )
 
-    # Fit with max_horizon
+    # Fit with an int horizons
     fcst_max = MLForecast(models=[LinearRegression()], freq=1)
-    fcst_max.fit(df, static_features=[], max_horizon=H)
+    fcst_max.fit(df, static_features=[], horizons=H)
     preds_max = fcst_max.predict(h=H, X_df=test_df)
 
     # Fit with equivalent horizons
@@ -1596,20 +1596,21 @@ def test_horizons_basic():
 
     # Verify only 2 models trained per model name
     assert len(fcst.models_["LinearRegression"]) == 2
-    # Models are stored as dict keyed by 0-indexed horizon
-    assert set(fcst.models_["LinearRegression"].keys()) == {6, 13}
+    # Models are stored as dict keyed by 1-indexed horizon
+    assert set(fcst.models_["LinearRegression"].keys()) == {7, 14}
 
+    fcst.fit(df, horizons=np.int64(2))
+    assert set(fcst.models_["LinearRegression"].keys()) == {1, 2}
 
-def test_horizons_mutual_exclusivity():
-    """Test error when both max_horizon and horizons provided."""
-    df = generate_daily_series(10, min_length=50, max_length=100)
-    fcst = MLForecast(
-        models=[LinearRegression()],
-        freq="D",
-        lags=[1, 7],
-    )
-    with pytest.raises(ValueError, match="Cannot specify both"):
-        fcst.fit(df, max_horizon=5, horizons=[7, 14])
+    for horizons in [7.0, iter([1, 3])]:
+        with pytest.raises(ValueError, match="positive integer or a list"):
+            fcst.fit(df, horizons=horizons)
+
+    fcst.fit(df, horizons=np.array([1, 3]))
+    assert set(fcst.models_["LinearRegression"].keys()) == {1, 3}
+
+    fcst.fit(df, horizons={4, 2})
+    assert set(fcst.models_["LinearRegression"].keys()) == {2, 4}
 
 
 def test_horizons_validation_empty():
@@ -1638,6 +1639,31 @@ def test_horizons_validation_non_positive():
     with pytest.raises(ValueError, match="positive integers"):
         fcst.fit(df, horizons=[-1, 7])
 
+    for horizons in [0, -1]:
+        with pytest.raises(ValueError, match="positive integer"):
+            fcst.fit(df, horizons=horizons)
+
+
+def test_horizon_features_invalid_type():
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    with pytest.raises(ValueError, match="dictionary .* or a list of templates"):
+        fcst.fit(df, horizons=2, horizon_features="bookings_horizon_{h}")
+
+
+def test_options_are_keyword_only():
+    df = generate_daily_series(2, min_length=30, max_length=30)
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    calls = [
+        lambda: fcst.fit(df, "unique_id"),
+        lambda: fcst.preprocess(df, "unique_id"),
+        lambda: fcst.history_warmup(df, "unique_id"),
+        lambda: fcst.cross_validation(df, 2, 1, "unique_id"),
+    ]
+    for call in calls:
+        with pytest.raises(TypeError, match="positional argument"):
+            call()
+
 
 def test_horizons_validation_non_integer():
     """Test error for non-integer horizons."""
@@ -1663,7 +1689,7 @@ def test_horizons_duplicate_handling():
 
     # Should have exactly 2 models after deduplication
     assert len(fcst.models_["LinearRegression"]) == 2
-    assert set(fcst.models_["LinearRegression"].keys()) == {6, 13}
+    assert set(fcst.models_["LinearRegression"].keys()) == {7, 14}
 
 
 def test_horizons_prediction():
@@ -1799,13 +1825,13 @@ def test_horizons_cross_validation():
         lags=[1, 7],
     )
 
-    # Use max_horizon=14 which is equivalent to horizons=[1,2,...,14]
+    # Use horizons=14 which is equivalent to horizons=[1,2,...,14]
     # This should work the same as before
     cv_results = fcst.cross_validation(
         df,
         n_windows=2,
         h=14,
-        max_horizon=14,
+        horizons=14,
     )
 
     # Should have predictions for all 14 horizons per series per window
@@ -1814,21 +1840,21 @@ def test_horizons_cross_validation():
 
 
 def test_horizons_backward_compatibility():
-    """Test that max_horizon=5 works identically to before."""
+    """Test that horizons=5 works identically to before."""
     df = generate_daily_series(10, min_length=50, max_length=100)
 
-    # Fit with max_horizon
+    # Fit with an int horizons
     fcst1 = MLForecast(
         models=[LinearRegression()],
         freq="D",
         lags=[1, 7],
     )
-    fcst1.fit(df, max_horizon=5)
+    fcst1.fit(df, horizons=5)
     preds1 = fcst1.predict(h=5)
 
-    # Models should be stored as dict with keys 0, 1, 2, 3, 4
+    # Models should be stored as dict with keys 1, 2, 3, 4, 5
     assert isinstance(fcst1.models_["LinearRegression"], dict)
-    assert set(fcst1.models_["LinearRegression"].keys()) == {0, 1, 2, 3, 4}
+    assert set(fcst1.models_["LinearRegression"].keys()) == {1, 2, 3, 4, 5}
 
     # Predictions should have 5 rows per series
     n_series = df["unique_id"].nunique()
@@ -1917,7 +1943,7 @@ def test_horizon_feature_templates_route_horizon_specific_exog(horizon_features_
     train, future = data["train"], data["future"]
 
     baseline = MLForecast(models=[LinearRegression()], freq=freq, lags=[1])
-    baseline.fit(train, static_features=[], max_horizon=H)
+    baseline.fit(train, static_features=[], horizons=H)
     with pytest.raises(ValueError, match="Input X contains NaN"):
         baseline.predict(h=H, X_df=future)
 
@@ -1925,8 +1951,8 @@ def test_horizon_feature_templates_route_horizon_specific_exog(horizon_features_
     templated.fit(
         train,
         static_features=[],
-        max_horizon=H,
-        horizon_feature_templates=["bookings_horizon_{h}"],
+        horizons=H,
+        horizon_features=["bookings_horizon_{h}"],
     )
     assert templated.horizon_features_ == data["horizon_features"]
     preds = _to_pandas(templated.predict(h=H, X_df=future))
@@ -1944,12 +1970,16 @@ def test_horizon_features_route_horizon_specific_exog(horizon_features_data):
     fcst.fit(
         train,
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features=data["horizon_features"],
     )
     assert fcst.horizon_features_ == data["horizon_features"]
     preds = _to_pandas(fcst.predict(h=H, X_df=future))
     assert preds.shape[0] == H
+    np_keys = {np.int64(h): cols for h, cols in data["horizon_features"].items()}
+    fcst2 = MLForecast(models=[LinearRegression()], freq=freq, lags=[1])
+    fcst2.fit(train, static_features=[], horizons=H, horizon_features=np_keys)
+    assert fcst2.horizon_features_ == data["horizon_features"]
     assert preds["LinearRegression"].notna().all()
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1968,12 +1998,8 @@ def test_horizon_feature_templates_require_direct_mode(df_engine):
     df = generate_daily_series(2, min_length=30, max_length=30, engine=df_engine)
     freq = "1d" if df_engine == "polars" else "D"
     fcst = MLForecast(models=[LinearRegression()], freq=freq, lags=[1])
-    with pytest.raises(
-        ValueError, match="only supported when using `max_horizon` or `horizons`"
-    ):
-        fcst.fit(
-            df, static_features=[], horizon_feature_templates=["bookings_horizon_{h}"]
-        )
+    with pytest.raises(ValueError, match="only supported when using `horizons`"):
+        fcst.fit(df, static_features=[], horizon_features=["bookings_horizon_{h}"])
 
 
 @pytest.mark.parametrize("df_engine", ["pandas", "polars"])
@@ -1982,9 +2008,7 @@ def test_horizon_features_require_direct_mode(df_engine):
     df = generate_daily_series(2, min_length=30, max_length=30, engine=df_engine)
     freq = "1d" if df_engine == "polars" else "D"
     fcst = MLForecast(models=[LinearRegression()], freq=freq, lags=[1])
-    with pytest.raises(
-        ValueError, match="only supported when using `max_horizon` or `horizons`"
-    ):
+    with pytest.raises(ValueError, match="only supported when using `horizons`"):
         fcst.fit(df, static_features=[], horizon_features={1: ["bookings_horizon_1"]})
 
 
@@ -2010,7 +2034,7 @@ def test_horizon_features_with_weights_and_fitted_values(df_engine):
     fcst.fit(
         train,
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features={
             1: ["bookings_horizon_1"],
             2: ["bookings_horizon_2"],
@@ -2061,7 +2085,7 @@ def test_horizon_features_transfer_learning_predict(df_engine):
     fcst.fit(
         base_train,
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features={
             1: ["bookings_horizon_1"],
             2: ["bookings_horizon_2"],
@@ -2215,6 +2239,43 @@ def test_horizons_cross_validation_polars_refit_false_as_numpy():
     n_series = df["unique_id"].n_unique()
     assert cv_results.shape[0] == n_series * 2 * 2
     assert "LinearRegression" in cv_results.columns
+
+
+def test_cross_validation_no_refit_as_numpy_fitted_values():
+    df = generate_daily_series(3, min_length=60, max_length=60, equal_ends=True)
+    df["x"] = np.random.default_rng(0).normal(size=len(df))
+    df["y"] = df["x"]
+    fitted = {}
+    for as_numpy in (False, True):
+        fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+        fcst.cross_validation(
+            df,
+            n_windows=2,
+            h=3,
+            static_features=[],
+            horizons=3,
+            refit=False,
+            fitted=True,
+            as_numpy=as_numpy,
+        )
+        assert fcst.ts.as_numpy is as_numpy
+        fitted[as_numpy] = fcst.cross_validation_fitted_values()
+    pd.testing.assert_frame_equal(fitted[True], fitted[False])
+    np.testing.assert_allclose(fitted[True]["LinearRegression"], fitted[True]["y"])
+
+
+def test_horizon_feature_templates_exclude_untrained_horizons():
+    """Columns of untrained horizons must not become shared features."""
+    df = generate_daily_series(2, min_length=40, max_length=40, equal_ends=True)
+    cols = ["feat_h1", "feat_h2", "feat_h3"]
+    df[cols] = np.random.default_rng(0).normal(size=(len(df), 3))
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    fcst.fit(df, static_features=[], horizons=[1, 3], horizon_features=["feat_h{h}"])
+    used = {
+        h: set(model.feature_names_in_)
+        for h, model in fcst.models_["LinearRegression"].items()
+    }
+    assert used == {1: {"lag1", "feat_h1"}, 3: {"lag1", "feat_h3"}}
 
 
 def test_fit_with_validate_data_clean():
@@ -2649,7 +2710,7 @@ def test_cross_validation_with_horizon_features(horizon_features_data):
         n_windows=2,
         h=H,
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features=data["horizon_features"],
     )
     cv_pd = _to_pandas(cv)
@@ -2673,14 +2734,11 @@ def test_horizon_features_all_horizon_specific():
     fcst.fit(
         train,
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features={1: ["feat_h1"], 2: ["feat_h2"]},
     )
-    from mlforecast.core import TimeSeries  # noqa: F401 — verifying internal state
-
-    exog_cols_all = fcst.ts._dynamic_exog_cols
-    common, _ = fcst.ts._split_horizon_exog_cols(exog_cols_all, fcst.horizon_features_)
-    assert common == []
+    assert fcst.ts._horizon_feature_cols(1) == ["feat_h1", "lag1"]
+    assert fcst.ts._horizon_feature_cols(2) == ["feat_h2", "lag1"]
     preds = fcst.predict(h=H, X_df=future)
     assert _to_pandas(preds).shape[0] == H
     assert _to_pandas(preds)["LinearRegression"].notna().all()
@@ -2703,8 +2761,8 @@ def test_horizon_feature_templates_no_matches(df_engine):
         fcst.fit(
             df,
             static_features=[],
-            max_horizon=H,
-            horizon_feature_templates=["nonexistent_{h}"],
+            horizons=H,
+            horizon_features=["nonexistent_{h}"],
         )
 
 
@@ -2718,8 +2776,8 @@ def test_horizon_features_save_load_templates(horizon_features_data):
     fcst.fit(
         train,
         static_features=[],
-        max_horizon=H,
-        horizon_feature_templates=["bookings_horizon_{h}"],
+        horizons=H,
+        horizon_features=["bookings_horizon_{h}"],
     )
     preds = _to_pandas(fcst.predict(h=H, X_df=future))
 
@@ -2763,8 +2821,8 @@ def test_horizon_feature_templates_conflicting_patterns(df_engine):
         fcst.fit(
             df,
             static_features=[],
-            max_horizon=H,
-            horizon_feature_templates=["feat_{h}_h2", "feat_1_h{h}"],
+            horizons=H,
+            horizon_features=["feat_{h}_h2", "feat_1_h{h}"],
         )
 
 
@@ -2778,7 +2836,7 @@ def test_predict_x_df_missing_horizon_features(horizon_features_data):
     fcst.fit(
         train,
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features=data["horizon_features"],
     )
     if isinstance(future, pl.DataFrame):
@@ -3026,9 +3084,7 @@ def test_non_feature_cols_excluded_from_horizon_templates(aux_cols_series):
     )
     statics = _statics(aux_cols_series)
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
-    kwargs = dict(
-        static_features=statics, max_horizon=2, horizon_feature_templates=["f_h{h}"]
-    )
+    kwargs = dict(static_features=statics, horizons=2, horizon_features=["f_h{h}"])
     with pytest.raises(ValueError, match="'f_h3' maps to horizon 3"):
         fcst.fit(df, **kwargs)
     fcst.fit(df, **kwargs, non_feature_cols=["f_h3"])
@@ -3596,7 +3652,7 @@ def _without_pooled_states_df():
 def test_predict_and_update_without_pooled_states(max_horizon):
     """Models pickled before pooled transforms existed have no `_pooled_states`."""
     fcst = MLForecast(models=[LinearRegression()], freq=1, lags=[1])
-    fcst.fit(_without_pooled_states_df(), max_horizon=max_horizon)
+    fcst.fit(_without_pooled_states_df(), horizons=max_horizon)
     expected = fcst.predict(2)
     del fcst.ts._pooled_states
     pd.testing.assert_frame_equal(fcst.predict(2), expected)
@@ -3612,3 +3668,27 @@ def test_forecast_fitted_values_without_pooled_states():
     del fcst.ts._pooled_states
     with pytest.warns(UserWarning, match="on demand"):
         pd.testing.assert_frame_equal(fcst.forecast_fitted_values(h=2), expected)
+
+
+def test_sparse_horizons_without_one_keep_every_series():
+    df = generate_daily_series(3, min_length=40, max_length=40)
+    fcst = MLForecast(
+        models=[LinearRegression()],
+        freq="D",
+        lags=[1, 2],
+        target_transforms=[Differences([1])],
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*dropped completely")
+        fcst.fit(df, horizons=[3, 5], fitted=True)
+    assert fcst.ts._dropped_series is None
+    fitted = fcst.forecast_fitted_values(h=3)
+    assert fitted["unique_id"].nunique() == 3
+
+
+def test_fitted_values_follow_the_models_after_preprocess():
+    df = generate_daily_series(3, min_length=40, max_length=40)
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    fcst.fit(df, horizons=3, fitted=True)
+    fcst.preprocess(df)
+    assert fcst.forecast_fitted_values(h=1)["h"].unique().tolist() == [1]

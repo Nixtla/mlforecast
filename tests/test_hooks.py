@@ -127,7 +127,7 @@ def test_warnings_raised_inside_stages_point_to_the_caller(series, stage, with_h
         lags=[1],
         hooks=[Profiler()] if with_hooks else None,
     )
-    kwargs = {"max_horizon": 2, "horizon_features": {1: []}}
+    kwargs = {"horizons": 2, "horizon_features": {1: []}}
     calls = {
         "preprocess": lambda: fcst.preprocess(series, **kwargs),
         "fit": lambda: fcst.fit(series, **kwargs),
@@ -326,15 +326,25 @@ def test_direct_models_emit_one_fit_model_per_horizon(series):
         lags=[1],
         hooks=[recorder],
     )
-    fcst.fit(series, max_horizon=2)
+    fcst.fit(series, horizons=2)
 
     fit_models = [kw for h, s, kw in recorder.events if h == "end" and s == "fit_model"]
     assert [(kw["name"], kw["h"]) for kw in fit_models] == [
-        ("LinearRegression", 0),
         ("LinearRegression", 1),
-        ("LinearRegression2", 0),
         ("LinearRegression2", 1),
+        ("LinearRegression", 2),
+        ("LinearRegression2", 2),
     ]
+
+
+@pytest.mark.parametrize("horizons", [None, [1, 3]])
+def test_profiler_records_the_horizon_of_each_fit_model(series, horizons):
+    profiler = Profiler()
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1], hooks=[profiler])
+    fcst.fit(series, horizons=horizons)
+    fit_model = [s for s in profiler.spans[0].children if s.stage == "fit_models"]
+    details = [child.details["horizon"] for child in fit_model[0].children]
+    assert details == ([None] if horizons is None else horizons)
 
 
 @pytest.mark.parametrize("max_horizon", [None, 2])
@@ -346,7 +356,7 @@ def test_profiler_times_each_model_in_predict(series, max_horizon):
         lags=[1],
         hooks=[profiler],
     )
-    fcst.fit(series, max_horizon=max_horizon)
+    fcst.fit(series, horizons=max_horizon)
     profiler.reset()
     fcst.predict(2)
 
@@ -376,7 +386,7 @@ def test_predict_model_result_is_the_models_predictions(series, max_horizon):
         lags=[1],
         hooks=[recorder],
     )
-    fcst.fit(series, max_horizon=max_horizon)
+    fcst.fit(series, horizons=max_horizon)
     preds = fcst.predict(2)
 
     assert list(recorder.results) == ["LinearRegression", "LinearRegression2"]
@@ -389,7 +399,7 @@ def test_each_horizon_fit_model_gets_its_own_weights(series):
     models_fit_kwargs = {"LinearRegression": {"sample_weight": None}}
     recorder = Recorder()
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1], hooks=[recorder])
-    fcst.fit(series, max_horizon=3, weight_col="w", models_fit_kwargs=models_fit_kwargs)
+    fcst.fit(series, horizons=3, weight_col="w", models_fit_kwargs=models_fit_kwargs)
 
     n_rows = [
         (len(kwargs["X"]), len(kwargs["fit_kwargs"]["sample_weight"]))
