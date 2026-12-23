@@ -2241,6 +2241,43 @@ def test_horizons_cross_validation_polars_refit_false_as_numpy():
     assert "LinearRegression" in cv_results.columns
 
 
+def test_cross_validation_no_refit_as_numpy_fitted_values():
+    df = generate_daily_series(3, min_length=60, max_length=60, equal_ends=True)
+    df["x"] = np.random.default_rng(0).normal(size=len(df))
+    df["y"] = df["x"]
+    fitted = {}
+    for as_numpy in (False, True):
+        fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+        fcst.cross_validation(
+            df,
+            n_windows=2,
+            h=3,
+            static_features=[],
+            horizons=3,
+            refit=False,
+            fitted=True,
+            as_numpy=as_numpy,
+        )
+        assert fcst.ts.as_numpy is as_numpy
+        fitted[as_numpy] = fcst.cross_validation_fitted_values()
+    pd.testing.assert_frame_equal(fitted[True], fitted[False])
+    np.testing.assert_allclose(fitted[True]["LinearRegression"], fitted[True]["y"])
+
+
+def test_horizon_feature_templates_exclude_untrained_horizons():
+    """Columns of untrained horizons must not become shared features."""
+    df = generate_daily_series(2, min_length=40, max_length=40, equal_ends=True)
+    cols = ["feat_h1", "feat_h2", "feat_h3"]
+    df[cols] = np.random.default_rng(0).normal(size=(len(df), 3))
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    fcst.fit(df, static_features=[], horizons=[1, 3], horizon_features=["feat_h{h}"])
+    used = {
+        h: set(model.feature_names_in_)
+        for h, model in fcst.models_["LinearRegression"].items()
+    }
+    assert used == {1: {"lag1", "feat_h1"}, 3: {"lag1", "feat_h3"}}
+
+
 def test_fit_with_validate_data_clean():
     """Test that fit with validate_data=True works on clean data without warnings."""
     # Use equal_ends=True to ensure all series have the same length
