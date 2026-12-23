@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from mlforecast.lgb_cv import LightGBMCV
 from .data_validation import _validate_no_null_times, validate_df
 from .compat import CatBoostRegressor
-from .target_transforms import _BaseGroupedArrayTargetTransform
+from .target_transforms import Differences, _BaseGroupedArrayTargetTransform
 from .utils import _resolve_num_threads
 from .conformal_prediction import (
     Calibration,
@@ -1205,6 +1205,25 @@ class MLForecast:
             static_features_pd = self.ts.static_features_
         else:
             static_features_pd = self.ts.static_features_.to_pandas()
+        # `update` keeps what the target transforms learned from the history
+        # they were fit on (e.g. the mean and scale of a scaler), so advancing
+        # with it would forecast every origin with the statistics of the first
+        # one. `Differences` learns nothing, the rest are fit again per origin.
+        advance_with_updates = all(
+            isinstance(tfm, Differences) for tfm in self.ts.target_transforms or []
+        )
+
+        def warm_ts(hist: pd.DataFrame, statics: pd.DataFrame) -> TimeSeries:
+            # a one-series instance wearing the parent's statics and feature
+            # order; `hist` only carries the static key columns
+            ts = self.ts._clone_warm(
+                hist, static_features=[id_col, *key_statics], non_feature_cols=None
+            )
+            ts.static_features_ = statics.reset_index(drop=True)
+            ts.static_features = self.ts.static_features
+            ts.features_order_ = list(self.ts.features_order_)
+            return ts
+
         bounds = np.flatnonzero(np.diff(uid_pos, prepend=-1, append=-1))
         parts = []
         for start, end in zip(bounds[:-1], bounds[1:]):
@@ -1220,27 +1239,23 @@ class MLForecast:
             if not valid_origins.size:
                 continue
 
-            # Fit once on the first valid origin and then move through origins with updates.
+            # Fit once on the first valid origin and then move through origins.
             first_origin = valid_origins[0]
-            hist = group.iloc[: first_origin + 1]
-            # a one-series instance wearing the parent's statics and feature
-            # order; `hist` only carries the static key columns
-            temp_ts = self.ts._clone_warm(
-                hist, static_features=[id_col, *key_statics], non_feature_cols=None
-            )
-            temp_ts.static_features_ = static_features_pd.iloc[
-                [uid_pos[start]]
-            ].reset_index(drop=True)
-            temp_ts.static_features = self.ts.static_features
-            temp_ts.features_order_ = list(self.ts.features_order_)
+            statics = static_features_pd.iloc[[uid_pos[start]]]
+            temp_ts = warm_ts(group.iloc[: first_origin + 1], statics)
 
             obs_frame = group[obs_cols]
             current_origin = first_origin
             preds_last: Dict[str, list] = {m: [] for m in model_names}
             for origin_idx in valid_origins:
                 if origin_idx > current_origin:
-                    # Advance the state to the current origin with observed values.
-                    temp_ts.update(obs_frame.iloc[current_origin + 1 : origin_idx + 1])
+                    if advance_with_updates:
+                        # Advance the state to the current origin with observed values.
+                        temp_ts.update(
+                            obs_frame.iloc[current_origin + 1 : origin_idx + 1]
+                        )
+                    else:
+                        temp_ts = warm_ts(group.iloc[: origin_idx + 1], statics)
                     current_origin = origin_idx
 
                 future = group.iloc[origin_idx + 1 : origin_idx + h + 1]

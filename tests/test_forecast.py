@@ -254,6 +254,41 @@ def test_recursive_forecast_fitted_values_on_demand_h_matches_slow_baseline():
     pd.testing.assert_frame_equal(fast, expected)
 
 
+@pytest.mark.parametrize(
+    "target_transforms",
+    [
+        [LocalStandardScaler()],
+        [Differences([1]), LocalStandardScaler()],
+    ],
+)
+def test_recursive_forecast_fitted_values_on_demand_h_refits_target_transforms(
+    target_transforms,
+):
+    # https://github.com/Nixtla/mlforecast/issues/843
+    h = 2
+    df = generate_daily_series(2, min_length=20, max_length=25, with_trend=True)
+    fcst = MLForecast(
+        models=LinearRegression(),
+        freq="D",
+        lags=[1, 2],
+        target_transforms=target_transforms,
+    )
+    fcst.fit(df, fitted=True)
+    fitted = fcst.forecast_fitted_values(h=h)
+
+    # each value is the forecast of the trained model from the history up to
+    # h steps before it, with the target transforms fit on that history
+    expected = []
+    for row in fitted.itertuples():
+        hist = df[
+            (df["unique_id"] == row.unique_id)
+            & (df["ds"] <= row.ds - pd.Timedelta(days=h))
+        ]
+        preds = fcst.transfer(hist).predict(h)
+        expected.append(preds["LinearRegression"].iloc[-1])
+    np.testing.assert_allclose(fitted["LinearRegression"], expected)
+
+
 def test_recursive_forecast_fitted_values_on_demand_uses_cached_train_snapshot():
     h = 3
     df = generate_daily_series(2, min_length=40, max_length=40)
