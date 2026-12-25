@@ -86,8 +86,8 @@ dev = [
 [tool.setuptools]
 include-package-data = true
 
-[tool.setuptools.packages]
-find = {}
+[tool.setuptools.packages.find]
+include = ["mlforecast*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mlforecast.__version__"}
