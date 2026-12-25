@@ -2104,6 +2104,7 @@ class TimeSeries:
         models: Dict[str, Dict[int, BaseEstimator]],
         horizon: int,
         before_predict_callback: Optional[Callable] = None,
+        after_predict_callback: Optional[Callable] = None,
         X_df: Optional[DFType] = None,
         model_span: Callable[[str, Any], ContextManager[_SpanResult]] = _no_model_span,
     ) -> DFType:
@@ -2214,6 +2215,8 @@ class TimeSeries:
                     ):
                         model_x = model_x.to_pandas()
                     preds = horizon_model.predict(model_x)
+                    if after_predict_callback is not None:
+                        preds = after_predict_callback(preds)
                     if len(preds) != len(self.uids):
                         raise ValueError(
                             f"Model returned {len(preds)} predictions but expected {len(self.uids)}"
@@ -2380,6 +2383,7 @@ class TimeSeries:
                     models=models,
                     horizon=horizon,
                     before_predict_callback=before_predict_callback,
+                    after_predict_callback=after_predict_callback,
                     X_df=X_df,
                     model_span=model_span,
                 )

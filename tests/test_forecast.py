@@ -1353,6 +1353,25 @@ def test_direct_forecasting_features_match_training_origin_row(
         )
 
 
+@pytest.mark.parametrize("settings", [{"max_horizon": 3}, {"horizons": [1, 3]}])
+def test_direct_forecasting_after_predict_callback(settings):
+    df = generate_daily_series(2, min_length=20, max_length=20)
+    fcst = MLForecast(LinearRegression(), freq="D", lags=[1])
+    fcst.fit(df, **settings)
+    baseline = fcst.predict(3)
+    calls = []
+
+    def adjust(preds):
+        calls.append(len(preds))
+        return preds + 1
+
+    result = fcst.predict(3, after_predict_callback=adjust)
+    assert calls == [2] * baseline["ds"].nunique()
+    np.testing.assert_allclose(
+        result["LinearRegression"], baseline["LinearRegression"] + 1
+    )
+
+
 @pytest.mark.parametrize("as_numpy", [False, True])
 def test_direct_forecasting_in_place_callback_does_not_leak(as_numpy):
     # without X_df every horizon reuses the origin features (shared when every
