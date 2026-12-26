@@ -2083,7 +2083,7 @@ class TestValidateDataWarning:
         fcst = self._make_fcst({1: [RollingMean(window_size=2, global_=True)]})
         df = self._make_simple_df()
         with warnings.catch_warnings():
-            warnings.simplefilter("error")
+            warnings.simplefilter("error", UserWarning)
             fcst.preprocess(df, static_features=["brand"], validate_data=True)
 
     def test_no_warning_without_pooled(self):

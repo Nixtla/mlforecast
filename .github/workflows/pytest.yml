@@ -103,3 +103,32 @@ jobs:
           RAY_ENABLE_UV_RUN_RUNTIME_ENV: 0
         # --timeout keeps a hung ray test from burning the job's full 6h budget
         run: uv run pytest --timeout=600 --reruns=2 --reruns-delay=2 --only-rerun="Socket recv error"
+
+  pandas-3:
+    needs: check-package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone repo
+        uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install dependencies
+        run: uv sync --group dev --upgrade-package mkdocstrings-parser
+
+      - name: Upgrade pandas to 3 (lockfile keeps polars at 1.31)
+        run: uv pip install "pandas>=3,<4"
+
+      - name: Check pandas major version
+        run: uv run --no-sync python -c "import pandas; assert int(pandas.__version__.split('.')[0]) >= 3, pandas.__version__"
+
+      - name: Run tests on pandas 3
+        run: uv run --no-sync pytest --no-cov --timeout=600

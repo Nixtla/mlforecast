@@ -540,8 +540,8 @@ def test_integer_timestamps(flow_config2, series):
     int_ds_res = ts.fit_transform(
         int_ds_series, id_col="unique_id", time_col="ds", target_col="y"
     )
-    int_ds_res["ds"] = pd.to_datetime(int_ds_res["ds"])
-    int_ds_res["identity"] = pd.to_datetime(int_ds_res["ds"])
+    int_ds_res["ds"] = int_ds_res["ds"].astype(series["ds"].dtype)
+    int_ds_res["identity"] = int_ds_res["ds"]
 
     df = TimeSeries(**flow_config2).fit_transform(
         series, id_col="unique_id", time_col="ds", target_col="y"
@@ -2064,7 +2064,7 @@ def test_ts_polars():
             "static_1": [1, 1],
         }
     ).with_columns(
-        pl.col("ds").dt.cast_time_unit("ns"),
+        pl.col("ds").cast(two_series["ds"].dtype),
         pl.col("unique_id").cast(pl.Categorical),
     )
     new_values = pl.concat([new_values, new_serie])
