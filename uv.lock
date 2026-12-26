@@ -2584,7 +2584,7 @@ requires-dist = [
     { name = "lightgbm", marker = "extra == 'spark'" },
     { name = "narwhals" },
     { name = "optuna" },
-    { name = "pandas", specifier = "<3.0" },
+    { name = "pandas", specifier = "<4" },
     { name = "polars", extras = ["numpy"], marker = "extra == 'polars'" },
     { name = "pyspark", marker = "extra == 'spark'", specifier = ">=3.3" },
     { name = "ray", extras = ["data", "train"], marker = "sys_platform != 'win32' and extra == 'ray'", specifier = ">=2.56" },

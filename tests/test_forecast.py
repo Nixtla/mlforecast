@@ -2225,7 +2225,7 @@ def test_fit_with_validate_data_clean():
 
     # Should not produce any warnings
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # Turn warnings into errors
+        warnings.simplefilter("error", UserWarning)  # Turn warnings into errors
         fcst.fit(df, validate_data=True)
 
     # Model should be fitted
@@ -2394,7 +2394,7 @@ def test_cross_validation_with_validate_data():
     # Should not produce warning when validate_data=False
     fcst2 = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         fcst2.cross_validation(df, n_windows=2, h=5, validate_data=False)
 
 
@@ -2951,7 +2951,7 @@ def test_non_numeric_key_feature_warns(dtype):
     with pytest.warns(UserWarning, match=r"non_feature_cols=\['brand'\]"):
         fcst.preprocess(series, static_features=["brand"])
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         fcst.preprocess(series, static_features=["brand"], non_feature_cols=["brand"])
 
 
@@ -3101,7 +3101,7 @@ def test_non_feature_cols_skipped_in_null_warning(aux_cols_series):
     fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1])
     fcst.fit(df, static_features=statics, non_feature_cols=[statics[0]])
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         fcst.predict(2)
 
 
@@ -3472,7 +3472,7 @@ def test_non_feature_cols_predict_ignores_unused_x_df_columns(aux_cols_series, e
         fcst.fit(df, static_features=statics, non_feature_cols=["promo"])
     expected = fcst.predict(3, X_df=future)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         actual = fcst.predict(3, X_df=unused)
     if engine == "polars":
         expected, actual = expected.to_pandas(), actual.to_pandas()
