@@ -55,7 +55,15 @@ def _fit_forecaster(engine, time_kind, strategy):
 @pytest.mark.parametrize("time_kind", ["integer", "datetime"])
 @pytest.mark.parametrize("strategy", ["recursive", "direct", "sparse"])
 @pytest.mark.parametrize(
-    "invalid", ["duplicate", "extra_duplicate", "missing", "off_grid", "extra_off_grid"]
+    "invalid",
+    [
+        "duplicate",
+        "duplicate_across_ids",
+        "extra_duplicate",
+        "missing",
+        "off_grid",
+        "extra_off_grid",
+    ],
 )
 def test_predict_rejects_invalid_future_keys(
     future_inputs, time_kind, strategy, invalid
@@ -66,6 +74,10 @@ def test_predict_rejects_invalid_future_keys(
     bad_future = future.copy()
     if invalid == "duplicate":
         bad_future.iloc[1] = bad_future.iloc[0]
+    elif invalid == "duplicate_across_ids":
+        # the last time of "a" is the first one of "b"
+        assert bad_future.loc[2, "timestamp"] == bad_future.loc[3, "timestamp"]
+        bad_future.iloc[3] = bad_future.iloc[2]
     elif invalid == "extra_duplicate":
         bad_future = pd.concat([bad_future, bad_future.iloc[[0]]], ignore_index=True)
     elif invalid == "missing":

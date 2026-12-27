@@ -3,10 +3,14 @@ import pytest
 
 # Skip entire directory if on Windows or required packages are not installed
 if sys.platform != "linux":
-    pytest.skip("Distributed interface is only supported on Linux", allow_module_level=True)
+    pytest.skip(
+        "Distributed interface is only supported on Linux", allow_module_level=True
+    )
 
 pytest.importorskip("pyspark", reason="PySpark is required for Spark distributed tests")
-pytest.importorskip("xgboost.spark", reason="xgboost[spark] is required for Spark XGBoost tests")
+pytest.importorskip(
+    "xgboost.spark", reason="xgboost[spark] is required for Spark XGBoost tests"
+)
 
 
 @pytest.fixture(scope="session")

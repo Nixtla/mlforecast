@@ -4,13 +4,13 @@ __all__ = ["TimeSeries"]
 import copy
 import inspect
 import reprlib
-import warnings
 from collections import Counter, OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import (
     Any,
     Callable,
+    ContextManager,
     Dict,
     Iterable,
     Iterator,
@@ -50,6 +50,7 @@ from .compat import CatBoostRegressor
 from .data_validation import _index_to_series, _validate_no_null_times
 from .date_features import _DUMMY_ALIASES, CalendarFeature
 from .grouped_array import GroupedArray, _gather_idxs
+from .hooks import _SpanResult
 from .lag_transforms import Lag, _BaseLagTransform
 from .pooled import (
     PooledState,
@@ -62,6 +63,7 @@ from .utils import (
     _ShortSeriesException,
     _resolve_num_threads,
 )
+from ._warnings import _warn
 
 date_features_dtypes = {
     "year": np.uint16,
@@ -115,6 +117,10 @@ def _build_transform_name(
     else:
         name = _build_lag_transform_name(tfm, lag)
     return name
+
+
+def _no_model_span(name: str, model: Any) -> ContextManager[_SpanResult]:  # noqa: ARG001
+    return nullcontext(_SpanResult())
 
 
 def _get_model_name(model) -> str:
@@ -201,6 +207,14 @@ def _validate_horizon_params(
     return None, None
 
 
+def _sort_bucket_by(tfm: _BaseLagTransform) -> _BaseLagTransform:
+    tfm = copy.deepcopy(tfm)
+    for leaf in tfm._pooled_leaves():
+        if leaf.bucket_by:
+            leaf.bucket_by = sorted(leaf.bucket_by)
+    return tfm
+
+
 def _parse_transforms(
     lags: Lags,
     lag_transforms: LagTransforms,
@@ -211,11 +225,23 @@ def _parse_transforms(
         namer = _build_transform_name
     for lag in lags:
         transforms[f"lag{lag}"] = Lag(lag)
+    seen_keys: Dict[str, Tuple[str, str]] = {}
     for lag in lag_transforms.keys():
         for tfm in lag_transforms[lag]:
             if isinstance(tfm, _BaseLagTransform):
                 tfm_name = namer(tfm, lag)
                 transforms[tfm_name] = copy.deepcopy(tfm)._set_core_tfm(lag)
+                default_name = _build_transform_name(tfm, lag)
+                prev_name, prev_default = seen_keys.setdefault(
+                    _build_transform_name(_sort_bucket_by(tfm), lag),
+                    (tfm_name, default_name),
+                )
+                if prev_default != default_name:
+                    _warn(
+                        f"The lag transforms {prev_name} and {tfm_name} compute the "
+                        "same feature, since their bucket_by only differ in "
+                        "column order. Please keep only one of them."
+                    )
             else:
                 tfm, *args = _as_tuple(tfm)
                 assert callable(tfm)
@@ -224,14 +250,50 @@ def _parse_transforms(
     return transforms
 
 
+def _null_cols(frame: "nw.DataFrame", cols: List[str]) -> List[str]:
+    """The `cols` of `frame` that have nulls."""
+    if not cols:
+        return []
+    counts = frame.select(cols).null_count().row(0)
+    return [c for c, n in zip(cols, counts) if n]
+
+
+def _resolve_static_features(
+    static_features: Optional[List[str]],
+    df_columns: Sequence[str],
+    id_col: str,
+    weight_col: Optional[str],
+) -> List[str]:
+    """The id followed by the listed static features."""
+    static_features = list(static_features or [])
+    missing = [c for c in static_features if c not in df_columns]
+    if missing:
+        raise ValueError(f"The static features {missing} are not in the data.")
+    if weight_col is not None and weight_col in static_features:
+        raise ValueError(f"The weight column '{weight_col}' can't be a static feature.")
+    return _dedupe_preserve_order([id_col, *static_features])
+
+
+def _get_dynamic_exog_cols(
+    columns: Iterable[str],
+    static_cols: Iterable[str],
+    features: Iterable[str],
+    date_sources: Iterable[str],
+    excluded_cols: Iterable[Optional[str]],
+) -> List[str]:
+    """User-provided exogenous columns that need time-alignment."""
+    exclude = {*static_cols, *features, *date_sources, *excluded_cols}
+    return [c for c in columns if c not in exclude]
+
+
 def _static_feature_changes_over_time(start_series, end_series) -> bool:
     """Whether a static feature differs between each series' start and end.
 
     Backend-agnostic (narwhals) and null-safe: two missing values count as equal
-    (so an all-null static feature, e.g. a null groupby key, is not flagged as
-    changing), while a missing-vs-present pair counts as a change. Mirrors the
-    dtype-aware "missing" rule used for pooled bucket keys (null, plus NaN for
-    float dtypes).
+    (so an all-null static feature, e.g. a null bucket_by key, is not flagged
+    as changing), while a missing-vs-present pair counts as a change. Mirrors
+    the dtype-aware "missing" rule used for pooled bucket keys (null, plus NaN
+    for float dtypes).
     """
     a = nw.from_native(start_series, series_only=True)
     b = nw.from_native(end_series, series_only=True)
@@ -259,6 +321,18 @@ def _assign_buckets(state, leaves, arrays) -> np.ndarray:
                 leaf._pooled_inner, remap, state.n_buckets
             )
     return np.searchsorted(state.bucket_uniques, uniques)[ids]
+
+
+def _series_major(dates_per_step):
+    """Concatenate per-step dates (one entry per series each) as [s0_h0, s0_h1, ..., s1_h0, ...].
+
+    Native concat/gather instead of a numpy round-trip, which would drop a polars tz.
+    """
+    n_series = len(dates_per_step[0])
+    order = np.arange(n_series * len(dates_per_step)).reshape(-1, n_series).T.ravel()
+    if isinstance(dates_per_step[0], pl_Series):
+        return pl.concat(dates_per_step, rechunk=True).gather(order)
+    return dates_per_step[0].append(list(dates_per_step[1:]))[order]
 
 
 def _to_native_index(values, *, df):
@@ -311,13 +385,12 @@ class TimeSeries:
         target_transforms: Optional[List[TargetTransform]] = None,
         lag_transforms_namer: Optional[Callable] = None,
         date_features_as_dummies: bool = False,
-        drop_auxiliary_columns: Union[bool, Sequence[str]] = True,
     ):
         self.freq = freq
         self.date_features_as_dummies = date_features_as_dummies
         num_threads = _resolve_num_threads(num_threads)
         if not isinstance(num_threads, int) or num_threads < 1:
-            warnings.warn("Setting num_threads to 1.")
+            _warn("Setting num_threads to 1.")
             num_threads = 1
         self.lags = [] if lags is None else list(lags)
         for lag in self.lags:
@@ -340,7 +413,6 @@ class TimeSeries:
                     "Can't use a lambda as a date feature because the function name gets used as the feature name."
                 )
         self.lag_transforms_namer = lag_transforms_namer
-        self.drop_auxiliary_columns = drop_auxiliary_columns
         self.transforms = _parse_transforms(
             lags=self.lags,
             lag_transforms=self.lag_transforms,
@@ -366,71 +438,63 @@ class TimeSeries:
             if isinstance(tfm, _BaseLagTransform) and tfm._pooled_leaves()
         }
 
-    def _get_pooled_tfms(self) -> Dict[Tuple, List[_BaseLagTransform]]:
-        """Group every pooled leaf by its bucket definition.
+    def _get_pooled_tfms(self) -> Dict[Tuple[str, ...], List[_BaseLagTransform]]:
+        """Group every pooled leaf by its bucket columns.
 
-        Key structure: ``(mode, group_cols, partition_cols)``::
+        The key is the sorted tuple of bucket columns, e.g.::
 
-            ("global", (), ())                    -- pure global
-            ("groupby", ("brand",), ())           -- pure groupby
-            ("local", (), ("promo",))             -- local partition
-            ("nonlocal", (), ("promo",))          -- global+partition
-            ("nonlocal", ("brand",), ("promo",))  -- groupby+partition
+            ()                        -- global
+            ("brand",)                -- pooled within each brand
+            ("promo", "unique_id")    -- per series and promo
 
         ``time_agg`` is not part of it: it changes how a bucket's rows are
         summarised, not which rows are in it, so it is a view over the state.
         Leaves sharing a key share one `PooledState`, so the panel is
         aggregated once however many transforms read it.
         """
-        pooled: Dict[Tuple, List[_BaseLagTransform]] = {}
+        pooled: Dict[Tuple[str, ...], List[_BaseLagTransform]] = {}
         for tfm in self._get_pooled_features().values():
             for leaf in tfm._pooled_leaves():
-                pooled.setdefault(leaf._pooled_key, []).append(leaf)
+                pooled.setdefault(leaf._bucket_cols(), []).append(leaf)
         return pooled
 
-    def _leaf_cols(self, attr: str) -> List[str]:
-        cols: List[str] = []
-        for leaves in self._get_pooled_tfms().values():
-            for leaf in leaves:
-                for c in getattr(leaf, attr):
-                    if c not in cols:
-                        cols.append(c)
-        return cols
+    @property
+    def _key_cols(self) -> List[str]:
+        """Columns used by some pooled key, other than the id."""
+        return _dedupe_preserve_order(
+            c
+            for leaves in self._get_pooled_tfms().values()
+            for leaf in leaves
+            for c in leaf.bucket_by or ()
+            if c != self.id_col
+        )
 
     @property
-    def _partition_cols(self) -> List[str]:
-        return self._leaf_cols("_pt_cols")
-
-    @property
-    def _pooled_aux_cols(self) -> List[str]:
-        group = self._leaf_cols("_gb_cols")
-        return group + [c for c in self._leaf_cols("_pt_cols") if c not in group]
+    def _pools_across_series(self) -> bool:
+        """Whether some pooled key mixes the rows of several series."""
+        return any(self.id_col not in key for key in self._pooled_states)
 
     @property
     def _future_input_cols(self) -> List[str]:
         """Columns whose future values must be supplied at predict time."""
         return _dedupe_preserve_order(
             [
-                *self._get_dynamic_exog_cols(self.features_order_),
+                *self._dynamic_exog_cols,
                 *self._dynamic_key_cols,
             ]
         )
+
+    def _future_inputs(self, df: DataFrame) -> Optional[DataFrame]:
+        """The columns of `df` that `predict` needs in `X_df`, or None."""
+        cols = self._future_input_cols
+        return df[[self.id_col, self.time_col, *cols]] if cols else None
 
     @property
     def _dynamic_key_cols(self) -> List[str]:
         statics = self.static_features_.columns
         return _dedupe_preserve_order(
-            c
-            for key in getattr(self, "_pooled_states", {})
-            for c in self._bucket_cols(key)
-            if c not in statics
+            c for key in self._pooled_states for c in key if c not in statics
         )
-
-    def _bucket_cols(self, key) -> List[str]:
-        """Columns whose values identify a bucket of the pooled `key`."""
-        mode, gcols, pcols = key
-        id_cols = [self.id_col] if mode == "local" else []
-        return [*id_cols, *gcols, *pcols]
 
     def _key_values(self, cols, frame, reps=None) -> List[np.ndarray]:
         """Values of pooled key columns: statics broadcast by `reps`, else `frame`'s."""
@@ -461,7 +525,7 @@ class TimeSeries:
         """
 
         def eval_leaf(leaf):
-            state = self._pooled_states[leaf._pooled_key]
+            state = self._pooled_states[leaf._bucket_cols()]
             if updates_only:
                 vals = state.update(leaf._pooled_kernel, leaf._pooled_inner)
                 return state.broadcast(vals)
@@ -550,10 +614,9 @@ class TimeSeries:
         for key, state in states.items():
             leaves = leaves_by_key.get(key, ())
             accumulators = [leaf for leaf in leaves if leaf._pooled_kernel.primes_state]
-            cols = self._bucket_cols(key)
             keys = [
                 k.reshape(n_series, n_new)
-                for k in self._key_values(cols, df, reps=np.full(n_series, n_new))
+                for k in self._key_values(key, df, reps=np.full(n_series, n_new))
             ]
             bids = np.zeros(n_series, dtype=np.int64)
             for j in range(n_new):
@@ -628,7 +691,7 @@ class TimeSeries:
                     # and the row kernels re-gather from the raw observations,
                     # so there is nothing to prime
                     continue
-                state = self._pooled_states[leaf._pooled_key]
+                state = self._pooled_states[leaf._bucket_cols()]
                 state.prime(kernel, leaf._pooled_inner)
         core_tfms = self._get_core_lag_tfms()
         if core_tfms:
@@ -804,20 +867,15 @@ class TimeSeries:
         """Names of all computed features."""
         return list(self.transforms.keys()) + self._date_feature_names
 
-    def _get_dynamic_exog_cols(self, df_columns: List[str]) -> List[str]:
-        """Identify user-provided exogenous columns that need time-alignment."""
-        static_cols = set(self.static_features_.columns)
-        lag_cols = set(self.transforms.keys())
-        date_cols = set(self._date_feature_names) | self._dummy_date_sources
-        exclude = (
-            static_cols
-            | lag_cols
-            | date_cols
-            | {self.id_col, self.time_col, self.target_col}
+    @property
+    def _dynamic_exog_cols(self) -> List[str]:
+        return _get_dynamic_exog_cols(
+            self.features_order_,
+            self.static_features_.columns,
+            self.features,
+            self._dummy_date_sources,
+            (self.id_col, self.time_col, self.target_col, self.weight_col),
         )
-        if self.weight_col is not None:
-            exclude.add(self.weight_col)
-        return [c for c in df_columns if c not in exclude]
 
     def _split_horizon_exog_cols(
         self,
@@ -872,6 +930,8 @@ class TimeSeries:
         static_features: Optional[List[str]] = None,
         keep_last_n: Optional[int] = None,
         weight_col: Optional[str] = None,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "TimeSeries":
         """Save the series values, ids and last dates."""
         validate_format(df, id_col, time_col, target_col)
@@ -879,12 +939,42 @@ class TimeSeries:
         validate_freq(df[time_col], self.freq)
         if ufp.is_nan_or_none(df[target_col]).any():
             raise ValueError(f"{target_col} column contains null values.")
+        if non_feature_cols is not None and not isinstance(non_feature_cols, list):
+            raise TypeError(
+                "non_feature_cols takes a list of column names, "
+                "e.g. non_feature_cols=['brand']"
+            )
+        non_feature_cols = [] if non_feature_cols is None else list(non_feature_cols)
+        missing = [c for c in non_feature_cols if c not in df.columns]
+        if missing:
+            raise ValueError(f"The non_feature_cols {missing} are not in the data.")
+        structural = [
+            c
+            for c in non_feature_cols
+            if c in (id_col, time_col, target_col, weight_col)
+        ]
+        if structural:
+            raise ValueError(
+                f"The non_feature_cols {structural} are the id, time, target or "
+                "weight columns, which are never features."
+            )
         self.id_col = id_col
         self.target_col = target_col
         self.time_col = time_col
         self.weight_col = weight_col
         self.keep_last_n = keep_last_n
         self.static_features = static_features
+        self.non_feature_cols = non_feature_cols
+        if static_features is not None and id_col in static_features:
+            to_drop = [time_col, target_col]
+        else:
+            to_drop = [id_col, time_col, target_col]
+        if weight_col is not None:
+            to_drop.append(weight_col)
+        static_features = _resolve_static_features(
+            static_features, list(df.columns), id_col, weight_col
+        )
+        self._validate_pooled_keys(static_features)
         sorted_df = df[[id_col, time_col, target_col]]
         sorted_df = ufp.copy_if_pandas(sorted_df, deep=False)
         uids, times, data, indptr, self._sort_idxs = ufp.process_df(
@@ -898,6 +988,9 @@ class TimeSeries:
         ga = GroupedArray(data, indptr)
         self.uids = _to_native_index(uids, df=df)
         self.last_dates = _to_native_index(times, df=df)
+        if isinstance(self.last_dates, pl_Series):
+            # process_df returns numpy times in UTC, which drops the polars tz
+            self.last_dates = self.last_dates.cast(df[time_col].dtype)
         self._check_aligned_ends()
         if self._sort_idxs is not None:
             self._restore_idxs: Optional[np.ndarray] = np.empty(
@@ -923,23 +1016,6 @@ class TimeSeries:
                     tfm.set_column_names(id_col, time_col, target_col)
                     sorted_df = tfm.fit_transform(sorted_df)
                     ga.data = sorted_df[target_col].to_numpy()
-        to_drop = [id_col, time_col, target_col]
-        if static_features is None:
-            partition_cols = self._partition_cols
-            static_features = [
-                c
-                for c in df.columns
-                if c not in [time_col, target_col]
-                and (c == id_col or c not in partition_cols)
-            ]
-        else:
-            if id_col not in static_features:
-                static_features = [id_col, *static_features]
-            else:
-                to_drop = [time_col, target_col]
-        if weight_col is not None:
-            to_drop.append(weight_col)
-            static_features = [f for f in static_features if f != weight_col]
         self.ga = ga
         series_starts = ga.indptr[:-1]
         series_ends = ga.indptr[1:] - 1
@@ -958,43 +1034,78 @@ class TimeSeries:
             ):
                 raise ValueError(
                     f"{feat} is declared as a static feature but its values change "
-                    "over time. Please set the `static_features` argument to "
-                    "indicate which features are static.\nIf all of your features "
-                    "are dynamic please set `static_features=[]`."
+                    "over time. Please remove it from `static_features`."
                 )
         self.static_features_ = statics_on_ends
-        raw_date_sources = self._dummy_date_sources
-        self.features_order_ = [
-            c for c in df.columns if c not in to_drop and c not in raw_date_sources
-        ] + [f for f in self.features if f not in df.columns]
-        if self.drop_auxiliary_columns is True:
-            to_exclude = set()
-            for lag_tfm in self.transforms.values():
-                if not isinstance(lag_tfm, _BaseLagTransform):
-                    continue
-                for col in getattr(lag_tfm, "groupby", None) or []:
-                    to_exclude.add(col)
-                for col in getattr(lag_tfm, "partition_by", None) or []:
-                    to_exclude.add(col)
-        elif self.drop_auxiliary_columns is False:
-            to_exclude = set()
-        else:
-            to_exclude = set(self.drop_auxiliary_columns)
-            unknown = [f for f in to_exclude if f not in self.features_order_]
-            if unknown:
-                warnings.warn(
-                    f"The following drop_auxiliary_columns were not found in the feature set: {unknown}",
-                    UserWarning,
-                )
-        self.features_order_ = [f for f in self.features_order_ if f not in to_exclude]
+        to_exclude = {*to_drop, *self._dummy_date_sources, *non_feature_cols}
+        self.features_order_ = [c for c in df.columns if c not in to_exclude] + [
+            f for f in self.features if f not in df.columns
+        ]
+        self._warn_non_numeric_key_features(df)
         self._build_pooled_states(df, sorted_df, ga)
         return self
+
+    def _warn_non_numeric_key_features(self, df: DataFrame) -> None:
+        features = set(self.features_order_)
+        key_features = [c for c in self._key_cols if c in features]
+        if not key_features:
+            return
+        schema = nw.from_native(df, eager_only=True).schema
+        non_numeric = [
+            c
+            for c in key_features
+            if not (schema[c].is_numeric() or schema[c] == nw.Boolean)
+        ]
+        if non_numeric:
+            _warn(
+                f"The bucket_by columns {non_numeric} aren't numeric and are passed "
+                "to the models as features. If they should only define the buckets, "
+                f"please use non_feature_cols={non_numeric}."
+            )
+
+    def _validate_pooled_keys(self, static_cols: List[str]) -> None:
+        """Checks on the pooled keys that need the id and the static columns."""
+        id_col = self.id_col
+        for name, tfm in self._get_pooled_features().items():
+            for leaf in tfm._pooled_leaves():
+                key = leaf._bucket_cols()
+                if id_col not in key:
+                    if leaf._requires_id_in_key:
+                        raise ValueError(
+                            f"{type(leaf).__name__}'s bucket_by must include "
+                            f"'{id_col}'. Found in: {name}."
+                        )
+                    continue
+                if all(c in static_cols for c in key):
+                    raise ValueError(
+                        f"bucket_by={leaf.bucket_by} holds '{id_col}' and only "
+                        "static columns, so each bucket is a single series. Please "
+                        f"use {leaf._per_series_hint()} instead. Found in: {name}."
+                    )
+                if (
+                    leaf.time_agg is not None
+                    and leaf.time_agg not in leaf._per_series_time_aggs
+                ):
+                    raise ValueError(
+                        f"time_agg requires a bucket_by without '{id_col}', "
+                        "since each (bucket, timestamp) has a single row. "
+                        f"Found in: {name}."
+                    )
+        for key, leaves in self._get_pooled_tfms().items():
+            if all(c in static_cols for c in key):
+                continue
+            for msg in _dedupe_preserve_order(
+                leaf._dynamic_key_warning
+                for leaf in leaves
+                if leaf._dynamic_key_warning is not None
+            ):
+                _warn(msg)
 
     def _build_pooled_states(self, df, sorted_df, ga) -> None:
         """Aggregate the panel into per-bucket channels, one state per key.
 
         Runs after the target transforms so the channels see the transformed
-        target, and after ``static_features_`` so ``groupby`` keys resolve.
+        target, and after ``static_features_`` so static key columns resolve.
         """
         self._pooled_states = {}
         pooled = self._get_pooled_tfms()
@@ -1009,14 +1120,11 @@ class TimeSeries:
         # rather than from series lengths, so a gap inside a series leaves an
         # empty cell instead of shifting every later row by one.
         times = np.asarray(sorted_df[time_col].to_numpy())
-        _, row_ord = np.unique(times, return_inverse=True)
-        row_ord = row_ord.astype(np.int64, copy=False).ravel()
+        row_ord = pd.factorize(times, sort=True)[0].astype(np.int64, copy=False)
         n_ordinals = int(row_ord.max()) + 1
         statics = self.static_features_
         row_cols = [
-            c
-            for c in self._pooled_aux_cols
-            if c in df.columns and c not in statics.columns
+            c for c in self._key_cols if c in df.columns and c not in statics.columns
         ]
         key_df = None
         if row_cols:
@@ -1025,29 +1133,17 @@ class TimeSeries:
                 key_df = ufp.take_rows(key_df, self._sort_idxs)
 
         for key, leaves in pooled.items():
-            mode, gcols, pcols = key
-            cols = self._bucket_cols(key)
-            if not pcols:
-                # a pure groupby bucket is broadcast from the statics at predict,
-                # so its key has to be static; with partition_by its dynamic
-                # columns are read per row from the frame
-                missing_static = [c for c in gcols if c not in statics.columns]
-                if missing_static:
-                    raise ValueError(
-                        "Groupby columns must be static features. "
-                        f"Missing from static_features: {missing_static}."
-                    )
             uniques = None
-            if all(c in statics.columns for c in cols):
-                if cols:
-                    series_bid, uniques = factorize(self._key_values(cols, None))
+            if all(c in statics.columns for c in key):
+                if key:
+                    series_bid, uniques = factorize(self._key_values(key, None))
                     n_buckets = len(uniques)
                 else:
                     series_bid = np.zeros(len(lens), dtype=np.int64)
                     n_buckets = 1
                 row_bid = np.repeat(series_bid, lens)
             else:
-                row_bid, uniques = factorize(self._key_values(cols, key_df, reps=lens))
+                row_bid, uniques = factorize(self._key_values(key, key_df, reps=lens))
                 n_buckets = len(uniques)
                 # seed with each series' assignment at its last observed
                 # timestamp; predict re-buckets every step
@@ -1056,6 +1152,7 @@ class TimeSeries:
             needs_rows = False
             for leaf in leaves:
                 leaf._pooled_kernel = get_kernel(leaf)
+                leaf._pooled_kernel.id_in_key = self.id_col in key
                 leaf._pooled_inner = leaf._pooled_kernel.make_inner()
                 if leaf._pooled_kernel.needs_rows:
                     # gathers the raw rows; a state of only these keeps no block
@@ -1065,9 +1162,7 @@ class TimeSeries:
                         base_channels(leaf._pooled_kernel.channels, leaf.time_agg)
                     )
             state = PooledState.build(
-                mode=mode,
-                group_cols=list(gcols),
-                partition_cols=list(pcols),
+                key_cols=list(key),
                 bucket_id_by_row=row_bid,
                 ordinal_by_row=row_ord,
                 y=y,
@@ -1212,14 +1307,40 @@ class TimeSeries:
             # we always want to drop rows with nulls in the target
             keep_rows = ~target_nulls
 
+        df_cols = set(df.columns)
+        date_features = [
+            f
+            for f in self.date_features
+            if not all(name in df_cols for name in self._date_feature_output_names(f))
+        ]
+        # pandas X is assembled from the arrays it needs, without filtering and
+        # extending a frame only to copy a subset of it
+        build_x = return_X_y and isinstance(df, pd.DataFrame)
+        row_mask: Optional[np.ndarray] = None
+        if return_X_y:
+            if self.weight_col is not None:
+                x_cols = [self.weight_col, *self.features_order_]
+            else:
+                x_cols = self.features_order_
+            if not build_x:
+                # only keep what X needs, so the row filter doesn't copy the rest
+                keep_cols = [c for c in x_cols if c in df_cols]
+                # a polars frame with no columns has no rows
+                if date_features or not keep_cols:
+                    keep_cols.append(self.time_col)
+                df = df[keep_cols]
+
         self._dropped_series: Optional[np.ndarray] = None
         if not keep_rows.all():
             # remove rows with nulls
             for k, v in features.items():
                 features[k] = v[keep_rows]
             target = target[keep_rows]
-            df = ufp.filter_with_mask(df, keep_rows)
-            df = ufp.copy_if_pandas(df, deep=False)
+            if build_x:
+                row_mask = keep_rows
+            else:
+                df = ufp.filter_with_mask(df, keep_rows)
+                df = ufp.copy_if_pandas(df, deep=False)
             last_idxs = self.ga.indptr[1:] - 1
             if self._sort_idxs is not None:
                 last_idxs = self._sort_idxs[last_idxs]
@@ -1227,13 +1348,13 @@ class TimeSeries:
             if last_vals_nan.any():
                 self._dropped_series = np.where(last_vals_nan)[0]
                 dropped_ids = reprlib.repr(list(self.uids[self._dropped_series]))
-                warnings.warn(
+                _warn(
                     "The following series were dropped completely "
                     f"due to the transformations and features: {dropped_ids}.\n"
                     "These series won't show up if you use `MLForecast.forecast_fitted_values()`.\n"
                     "You can set `dropna=False` or use transformations that require less samples to mitigate this"
                 )
-        else:
+        elif not build_x:
             # we'll be assigning columns below; copy_if_pandas is a no-op on polars (immutable)
             df = ufp.copy_if_pandas(df, deep=False)
 
@@ -1242,29 +1363,33 @@ class TimeSeries:
         del self._restore_idxs, self._sort_idxs
 
         # lag transforms
+        new_cols: Dict[str, Any] = {}
         for feat in self.transforms.keys():
             if feat in features:
-                df = ufp.assign_columns(df, feat, features[feat])
+                if build_x:
+                    new_cols[feat] = features[feat]
+                else:
+                    df = ufp.assign_columns(df, feat, features[feat])
 
         # date features
-        df_cols = set(df.columns)
-        date_features = [
-            f
-            for f in self.date_features
-            if not all(name in df_cols for name in self._date_feature_output_names(f))
-        ]
         if date_features:
-            unique_dates = df[self.time_col].unique()
+            times = df[self.time_col]
+            if row_mask is not None:
+                times = times[row_mask]
+            unique_dates = times.unique()
             # pandas positional-map fast path; narwhals rewrite would regress this hot path
             if isinstance(df, pd.DataFrame):
                 # all kinds of trickery to make this fast
                 unique_dates = pd.Index(unique_dates)
-                restore_idxs = unique_dates.get_indexer(df[self.time_col])
+                restore_idxs = unique_dates.get_indexer(times)
                 for feature in date_features:
                     for feat_name, feat_vals in self._compute_date_feature(
                         unique_dates, feature
                     ).items():
-                        df[feat_name] = feat_vals[restore_idxs]
+                        if build_x:
+                            new_cols[feat_name] = feat_vals[restore_idxs]
+                        else:
+                            df[feat_name] = feat_vals[restore_idxs]
             # backend-specific date-feature fast path (pandas positional-map + polars expr build); kept for performance
             elif isinstance(df, pl_DataFrame):
                 exprs = []
@@ -1291,11 +1416,10 @@ class TimeSeries:
 
         # assemble return
         if return_X_y:
-            if self.weight_col is not None:
-                x_cols = [self.weight_col, *self.features_order_]
+            if build_x:
+                X = self._assemble_X(df, x_cols, new_cols, row_mask)
             else:
-                x_cols = self.features_order_
-            X = df[x_cols]
+                X = df[x_cols]
             if as_numpy:
                 X = ufp.to_numpy(X)
             return X, target
@@ -1311,6 +1435,28 @@ class TimeSeries:
             df = ufp.copy_if_pandas(df, deep=False)
             df = ufp.assign_columns(df, self.target_col, target)
         return df
+
+    @staticmethod
+    def _assemble_X(
+        df: pd.DataFrame,
+        x_cols: List[str],
+        new_cols: Dict[str, Any],
+        row_mask: Optional[np.ndarray],
+    ) -> pd.DataFrame:
+        data = {}
+        for col in x_cols:
+            if col in data:
+                continue
+            if col in new_cols:
+                data[col] = new_cols[col]
+            else:
+                values = df[col].array
+                # copied either way, so X never shares memory with the input
+                data[col] = values.copy() if row_mask is None else values[row_mask]
+        index = df.index if row_mask is None else df.index[row_mask]
+        # columns keeps repeated names, which the dict alone would collapse
+        columns = pd.Index(x_cols, name=df.columns.name)
+        return pd.DataFrame(data, index=index, columns=columns, copy=False)
 
     def _transform_per_horizon(
         self,
@@ -1337,7 +1483,7 @@ class TimeSeries:
         Yields:
             Tuple of (horizon_index, X, y) where horizon_index is 0-indexed
         """
-        exog_cols = self._get_dynamic_exog_cols(self.features_order_)
+        exog_cols = self._dynamic_exog_cols
         exog_cols_set = set(exog_cols)
         common_exog_cols, horizon_exog_map = self._split_horizon_exog_cols(
             exog_cols, self.horizon_features_
@@ -1454,10 +1600,12 @@ class TimeSeries:
         as_numpy: bool = False,
         weight_col: Optional[str] = None,
         horizon_features: Optional[Dict[int, List[str]]] = None,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> Union[DFType, Tuple[DFType, np.ndarray]]:
         """Add the features to `data` and save the required information for the predictions step.
 
-        If not all features are static, specify which ones are in `static_features`.
+        Features that are constant for each serie must be listed in `static_features`, the rest are dynamic.
         If you don't want to drop rows with null values after the transformations set `dropna=False`
         If `keep_last_n` is not None then that number of observations is kept across all series for updates.
 
@@ -1467,6 +1615,7 @@ class TimeSeries:
                       Mutually exclusive with max_horizon.
             horizon_features: Mapping of 1-indexed horizons to the dynamic
                 exogenous columns each horizon's model uses.
+            non_feature_cols: Columns of `data` that aren't passed to the models.
         """
         self.dropna = dropna
         self.as_numpy = as_numpy
@@ -1479,6 +1628,7 @@ class TimeSeries:
             static_features=static_features,
             keep_last_n=keep_last_n,
             weight_col=weight_col,
+            non_feature_cols=non_feature_cols,
         )
         return self._transform(
             df=data,
@@ -1503,6 +1653,8 @@ class TimeSeries:
         as_numpy: Optional[bool] = None,
         horizon_features: Optional[Dict[int, List[str]]] = None,
         trim: bool = True,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "TimeSeries":
         """Build all internal state from `df` without materializing features.
 
@@ -1517,7 +1669,8 @@ class TimeSeries:
             id_col: Column that identifies each serie.
             time_col: Column that identifies each timestep.
             target_col: Column that contains the target.
-            static_features: Names of the features that are static.
+            static_features: Names of the columns that are constant for each
+                serie, whether or not they are features. Other columns are dynamic.
             keep_last_n: Keep only these many records from each serie. When
                 None it's inferred from the transforms, like in `fit_transform`.
             weight_col: Column that contains the sample weights.
@@ -1535,6 +1688,7 @@ class TimeSeries:
             trim: Apply the `keep_last_n` trim after warming the transform
                 state. `MLForecast.transfer` disables this to keep the full
                 provided history.
+            non_feature_cols: Columns of `df` that aren't passed to the models.
         """
         self._fit(
             df=df,
@@ -1544,6 +1698,7 @@ class TimeSeries:
             static_features=static_features,
             keep_last_n=keep_last_n,
             weight_col=weight_col,
+            non_feature_cols=non_feature_cols,
         )
         # must run before trimming: local stateful transforms (Expanding*/EWM)
         # warm their buffers from the full history
@@ -1609,8 +1764,11 @@ class TimeSeries:
             target_transforms=target_transforms,
             lag_transforms_namer=self.lag_transforms_namer,
             date_features_as_dummies=self.date_features_as_dummies,
-            drop_auxiliary_columns=self.drop_auxiliary_columns,
         )
+
+    def _kept_non_feature_cols(self, df: DataFrame) -> List[str]:
+        """The non_feature_cols from the last fit that are in `df`."""
+        return [c for c in getattr(self, "non_feature_cols", []) if c in df.columns]
 
     def _clone_warm(
         self, df: DataFrame, *, trim: bool = False, **overrides: Any
@@ -1621,7 +1779,15 @@ class TimeSeries:
         default `trim=False` keeps the full history `df` provides.
         """
         out = self._clone_cold()
-        out.history_warmup(df, **{**self._fit_settings(), **overrides}, trim=trim)
+        settings = self._fit_settings()
+        settings["non_feature_cols"] = self._kept_non_feature_cols(df)
+        if self.static_features:
+            settings["static_features"] = [
+                c
+                for c in self.static_features
+                if c in df.columns or c not in self.non_feature_cols
+            ]
+        out.history_warmup(df, **{**settings, **overrides}, trim=trim)
         return out
 
     def _update_y(self, new: np.ndarray) -> None:
@@ -1740,7 +1906,7 @@ class TimeSeries:
         repeated = np.repeat(np.asarray(self.uids), h)
         return pd.Series(repeated, name=self.id_col, dtype=self.uids.dtype)
 
-    def _get_predictions(self) -> DataFrame:
+    def _get_predictions(self, raw_preds: np.ndarray) -> DataFrame:
         """Get all the predicted values with their corresponding ids and datestamps."""
         h = len(self.y_pred)
         # native-container boundary — uids/df constructor selected per backend
@@ -1752,8 +1918,8 @@ class TimeSeries:
         df = df_constructor(
             {
                 self.id_col: uids,
-                self.time_col: np.array(self.test_dates).ravel("F"),
-                f"{self.target_col}_pred": self._get_raw_predictions(),
+                self.time_col: _series_major(self.test_dates),
+                f"{self.target_col}_pred": raw_preds,
             },
         )
         return df
@@ -1762,36 +1928,49 @@ class TimeSeries:
         """One row per series from ``X_df`` for the current horizon step (``self._h``)."""
         n_series = len(self.uids)
         h = X_df.shape[0] // n_series
-        row_offset = min(self._h, h - 1)
-        rows = np.arange(row_offset, X_df.shape[0], h)
+        rows = np.arange(self._h, X_df.shape[0], h)
         return ufp.drop_index_if_pandas(ufp.take_rows(X_df, rows))
 
     def _update_partition_assignments(self, X_df):
-        """Re-bucket every series for the current step from its partitioned keys.
+        """Re-bucket every series for the current step from its dynamic keys.
 
         Returns the sliced ``X_row`` (one row per series for this step) so
         ``_get_features_for_next_step`` can reuse it, or ``None`` when no key
         was read from it.
         """
         X_row = None
-        for key, state in getattr(self, "_pooled_states", {}).items():
-            _, _, pcols = key
-            if not pcols:
+        statics = self.static_features_.columns
+        for key, state in self._pooled_states.items():
+            if all(c in statics for c in key):
                 continue
             if X_row is None and X_df is not None:
                 X_row = self._current_step_rows(X_df)
-            keys = self._key_values(self._bucket_cols(key), X_row)
+            keys = self._key_values(key, X_row)
             assert state.bucket_uniques is not None
             state.set_series_bucket_id(lookup(keys, state.bucket_uniques))
         return X_row
 
     def _get_features_for_next_step(self, X_df=None):
+        new_x, X_row = self._next_step_base(X_df)
+        new_x = self._finish_step_features(new_x, X_df, X_row)
+        self._h += 1
+        return new_x
+
+    def _next_step_base(self, X_df=None):
+        """Statics plus the lag, date and pooled features of the next step.
+
+        Pooled dynamic keys are read from ``X_df`` at step ``self._h``. Also
+        returns that ``X_row`` when it was sliced (``None`` otherwise).
+        """
         X_row = self._update_partition_assignments(X_df)
         # same frame _update_features builds, but with the statics trimmed to
         # model features (_statics_keep) so columns dropped by the
         # features_order_ selection below aren't carried through every step
         features_df = self._compute_features_df()
-        new_x = ufp.horizontal_concat([self._statics_keep, features_df])
+        return ufp.horizontal_concat([self._statics_keep, features_df]), X_row
+
+    def _finish_step_features(self, new_x, X_df=None, X_row=None):
+        """Append ``X_df``'s rows for step ``self._h`` and order like training."""
         # statics were scanned in _predict_setup and computed features while
         # building them in _update_features; assembled here in new_x column
         # order (statics, features, X_row) so the warning matches a full scan
@@ -1803,13 +1982,10 @@ class TimeSeries:
                 # X_df is fixed for the whole predict; scan it once so the
                 # common no-nulls case skips the per-step check entirely
                 xdf_nw = nw.from_native(X_df, eager_only=True)
-                if xdf_nw.columns:
-                    xdf_null_counts = xdf_nw.null_count().row(0)
-                    self._xdf_null_cols = [
-                        c for c, n in zip(xdf_nw.columns, xdf_null_counts) if n
-                    ]
-                else:
-                    self._xdf_null_cols = []
+                feature_set = set(self.features_order_)
+                self._xdf_null_cols = _null_cols(
+                    xdf_nw, [c for c in xdf_nw.columns if c in feature_set]
+                )
             if self._xdf_null_cols:
                 row_nw = nw.from_native(X_row, eager_only=True).select(
                     self._xdf_null_cols
@@ -1820,8 +1996,7 @@ class TimeSeries:
                 ]
             new_x = ufp.horizontal_concat([new_x, X_row])
         if cols_with_nulls:
-            warnings.warn(f"Found null values in {', '.join(cols_with_nulls)}.")
-        self._h += 1
+            _warn(f"Found null values in {', '.join(cols_with_nulls)}.")
         if list(new_x.columns) != self.features_order_:
             new_x = new_x[self.features_order_]
         if self.as_numpy:
@@ -1872,21 +2047,16 @@ class TimeSeries:
         if getattr(self, "_static_null_src", None) is self.static_features_:
             return
         self._static_null_src = self.static_features_
-        self._static_null_cols: List[str] = []
         statics_nw = nw.from_native(self.static_features_, eager_only=True)
-        if statics_nw.columns:
-            static_null_counts = statics_nw.null_count().row(0)
-            self._static_null_cols = [
-                c for c, n in zip(statics_nw.columns, static_null_counts) if n
-            ]
+        feature_set = set(self.features_order_)
+        static_cols = [c for c in statics_nw.columns if c in feature_set]
+        self._static_null_cols = _null_cols(statics_nw, static_cols)
         # cache the statics restricted to actual model features (usually all
         # but the id column, which can itself be a feature when the user lists
         # it in static_features) so the per-step feature assembly doesn't
         # carry columns that the features_order_ selection drops at the end.
         # when no static column is a feature keep the full frame: it provides
         # the row count of new_x (e.g. no computed features at all)
-        feature_set = set(self.features_order_)
-        static_cols = [c for c in statics_nw.columns if c in feature_set]
         if static_cols and static_cols != statics_nw.columns:
             self._statics_keep = self.static_features_[static_cols]
         else:
@@ -1899,10 +2069,11 @@ class TimeSeries:
         before_predict_callback: Optional[Callable] = None,
         after_predict_callback: Optional[Callable] = None,
         X_df: Optional[DFType] = None,
+        model_span: Callable[[str, Any], ContextManager[_SpanResult]] = _no_model_span,
     ) -> DFType:
         """Use `model` to predict the next `horizon` timesteps."""
         for i, (name, model) in enumerate(models.items()):
-            with self._backup():
+            with self._backup(), model_span(name, model) as span:
                 self._predict_setup()
                 for _ in range(horizon):
                     new_x = self._get_features_for_next_step(X_df)
@@ -1918,13 +2089,14 @@ class TimeSeries:
                     if after_predict_callback is not None:
                         predictions = after_predict_callback(predictions)
                     self._update_y(predictions)
+                raw_preds = self._get_raw_predictions()
                 if i == 0:
-                    preds = self._get_predictions()
+                    preds = self._get_predictions(raw_preds)
                     rename_dict = {f"{self.target_col}_pred": name}
                     preds = ufp.rename(preds, rename_dict)
                 else:
-                    raw_preds = self._get_raw_predictions()
                     preds = ufp.assign_columns(preds, name, raw_preds)
+                span.result = raw_preds
         return preds
 
     def _predict_multi(
@@ -1933,6 +2105,7 @@ class TimeSeries:
         horizon: int,
         before_predict_callback: Optional[Callable] = None,
         X_df: Optional[DFType] = None,
+        model_span: Callable[[str, Any], ContextManager[_SpanResult]] = _no_model_span,
     ) -> DFType:
         assert self.max_horizon is not None
         if horizon > self.max_horizon:
@@ -1966,37 +2139,17 @@ class TimeSeries:
         uids = self._get_future_ids(output_horizon)
 
         if is_sparse:
-            # Generate dates only for the specific horizons we're predicting
-            # uids structure is [s0, s0, ..., s0 (output_horizon times), s1, s1, ..., s1, ...]
-            # So dates need to be [s0_h0, s0_h1, ..., s1_h0, s1_h1, ...]
+            # h is 0-indexed, so step h is h + 1 periods after the last date
+            dates = _series_major(
+                [
+                    ufp.offset_times(self.curr_dates, self.freq, h + 1)
+                    for h in horizons_to_predict
+                ]
+            )
             if isinstance(self.curr_dates, pl_Series):
                 df_constructor = pl_DataFrame
-                # Compute dates for all horizons, then stack and flatten.
-                # horizons_to_predict is 0-indexed; offset_times(dates, freq, n) gives
-                # dates + n*freq, so h + 1 converts 0-indexed h to a 1-step-ahead offset.
-                dates_per_horizon = [
-                    ufp.offset_times(self.curr_dates, self.freq, h + 1)
-                    for h in horizons_to_predict
-                ]
-                # backend-specific date-matrix build at prediction assembly
-                # Stack: each row is a series, each col is a horizon
-                dates_matrix = pl.DataFrame(dates_per_horizon).transpose()
-                # Flatten row by row: [s0_h0, s0_h1, ..., s1_h0, s1_h1, ...]
-                dates = dates_matrix.to_numpy().ravel()
-                dates = pl.Series(dates)
             else:
                 df_constructor = pd.DataFrame
-                # Compute dates for all horizons, then stack and flatten.
-                # horizons_to_predict is 0-indexed; offset_times(dates, freq, n) gives
-                # dates + n*freq, so h + 1 converts 0-indexed h to a 1-step-ahead offset.
-                dates_per_horizon = [
-                    ufp.offset_times(self.curr_dates, self.freq, h + 1)
-                    for h in horizons_to_predict
-                ]
-                # Stack: each row is a series, each col is a horizon
-                dates_matrix = np.column_stack(dates_per_horizon)
-                # Flatten row by row: [s0_h0, s0_h1, ..., s1_h0, s1_h1, ...]
-                dates = dates_matrix.ravel()
         else:
             # Original behavior: generate contiguous date range
             starts = ufp.offset_times(self.curr_dates, self.freq, 1)
@@ -2007,7 +2160,7 @@ class TimeSeries:
                 df_constructor = pd.DataFrame
 
         result = df_constructor({self.id_col: uids, self.time_col: dates})
-        exog_cols = self._get_dynamic_exog_cols(self.features_order_)
+        exog_cols = self._dynamic_exog_cols
         common_exog_cols, horizon_exog_map = self._split_horizon_exog_cols(
             exog_cols, self.horizon_features_
         )
@@ -2022,18 +2175,25 @@ class TimeSeries:
                     [feature_idx[c] for c in h_cols], dtype=np.int32
                 )
 
+        # every horizon's model is trained on the forecast origin's lag, date
+        # and pooled features (pooled keys from X_df's first step), so compute
+        # them once and only read X_df at step h
+        with self._backup():
+            base_x, _ = self._next_step_base(X_df)
         for name, model in models.items():
-            with self._backup():
-                self._predict_setup()
+            with model_span(name, model) as span:
                 predictions = np.empty((len(self.uids), output_horizon))
 
                 for out_idx, h in enumerate(horizons_to_predict):
-                    # Advance features to the correct horizon step
-                    # We need to step through all horizons up to h to maintain state
-                    while self._h <= h:
-                        new_x = self._get_features_for_next_step(X_df)
+                    self._h = h
+                    new_x = self._finish_step_features(base_x, X_df)
 
                     if before_predict_callback is not None:
+                        if X_df is None:
+                            # without X_df new_x can be the shared origin
+                            # frame, so a callback editing it in place would
+                            # leak into later horizons and models
+                            new_x = copy.copy(new_x)
                         new_x = before_predict_callback(new_x)
 
                     model_x = new_x
@@ -2062,6 +2222,7 @@ class TimeSeries:
 
                 raw_preds = predictions.ravel()
                 result = ufp.assign_columns(result, name, raw_preds)
+                span.result = raw_preds
         return result
 
     def _has_ga_target_tfms(self):
@@ -2113,14 +2274,14 @@ class TimeSeries:
         after_predict_callback: Optional[Callable] = None,
         X_df: Optional[DFType] = None,
         ids: Optional[List[str]] = None,
+        model_span: Callable[[str, Any], ContextManager[_SpanResult]] = _no_model_span,
     ) -> DFType:
-        if ids is not None:
-            has_nonlocal = any(mode != "local" for mode, _, _ in self._pooled_states)
-            if has_nonlocal:
-                raise ValueError(
-                    "Cannot use `ids` with global, group, or nonlocal partition lag transforms. "
-                    "These transforms require forecasting all series together."
-                )
+        if ids is not None and self._pools_across_series:
+            raise ValueError(
+                "Cannot use `ids` with pooled lag transforms whose bucket_by "
+                f"doesn't include '{self.id_col}'. These transforms require "
+                "forecasting all series together."
+            )
         self._check_aligned_ends()
         if ids is not None:
             unseen = set(ids) - set(self.uids)
@@ -2131,13 +2292,15 @@ class TimeSeries:
             idxs: Optional[np.ndarray] = np.where(ufp.is_in(self.uids, ids))[0]
         else:
             idxs = None
+        future_input_cols = self._future_input_cols
         if X_df is None:
-            required_future_cols = set(self._future_input_cols)
-            if required_future_cols:
+            if future_input_cols:
                 raise ValueError(
                     "X_df is required for prediction because future values are needed "
                     "for feature generation or model inputs used during training: "
-                    f"{sorted(required_future_cols)}."
+                    f"{sorted(future_input_cols)}. If some of these columns are "
+                    "constant for each series, list them in `static_features` when "
+                    "fitting."
                 )
         with self._maybe_subset(idxs):
             # invalidate the per-predict statics cache in _predict_setup
@@ -2155,71 +2318,64 @@ class TimeSeries:
                 ]
                 common = [c for c in dynamics if c in statics]
                 if common:
-                    warnings.warn(
+                    _warn(
                         "The following columns were provided through X_df but were considered "
                         f"static during fit and will be ignored: {common}. "
                         "If any of these columns should vary over the forecast horizon, refit "
-                        "with static_features=[] or exclude them from static_features.",
-                        UserWarning,
-                        stacklevel=2,
+                        "without them in static_features."
                     )
-                required_future_cols = set(self._future_input_cols)
-                missing = sorted(required_future_cols - set(dynamics))
+                missing = sorted(set(future_input_cols) - set(dynamics))
                 if missing:
                     raise ValueError(
                         "X_df is missing future values required for feature generation or "
                         f"model inputs used during training: {missing}."
                     )
+                needed = [self.id_col, self.time_col, *future_input_cols]
+                if list(X_df.columns) != needed:
+                    X_df = X_df[needed]
                 starts = ufp.offset_times(self.last_dates, self.freq, 1)
                 ends = ufp.offset_times(self.last_dates, self.freq, horizon)
                 expected_rows_X = len(self.uids) * horizon
+                order_col = "_mlforecast_id_order"
+                while order_col in X_df.columns:
+                    order_col += "_"
                 dates_validation = type(X_df)(
                     {
                         self.id_col: self.uids,
                         "_start": starts,
                         "_end": ends,
+                        order_col: np.arange(len(self.uids)),
                     }
                 )
                 X_df = ufp.join(X_df, dates_validation, on=self.id_col)
                 mask = ufp.between(X_df[self.time_col], X_df["_start"], X_df["_end"])
                 X_df = ufp.filter_with_mask(X_df, mask)
-                X_df = ufp.sort(X_df, [self.id_col, self.time_col])
-                future_ids = X_df[self.id_col].to_numpy()
-                future_times = X_df[self.time_col].to_numpy()
-                if (
-                    (future_ids[1:] == future_ids[:-1])
-                    & (future_times[1:] == future_times[:-1])
-                ).any():
+                if X_df.shape[0] < expected_rows_X:
                     raise ValueError(
-                        "X_df has duplicate rows for an id and timestamp in the forecast horizon."
-                    )
-                expected = ufp.make_future_dataframe(
-                    uids=self.uids,
-                    last_times=self.last_dates,
-                    freq=self.freq,
-                    h=horizon,
-                    id_col=self.id_col,
-                    time_col=self.time_col,
-                )
-                expected = ufp.sort(expected, [self.id_col, self.time_col])
-                if (
-                    X_df.shape[0] != expected_rows_X
-                    or not np.array_equal(future_ids, expected[self.id_col].to_numpy())
-                    or not np.array_equal(
-                        future_times, expected[self.time_col].to_numpy()
-                    )
-                ):
-                    msg = (
-                        "Found missing or unexpected inputs in X_df. "
-                        "It should have one row per id and timestamp in the forecast horizon.\n"
+                        f"Found missing inputs in X_df. It has {X_df.shape[0]} rows "
+                        f"but {expected_rows_X} are expected for horizon {horizon}, "
+                        "one per id and timestamp.\n"
                         "You can get the expected structure by running `MLForecast.make_future_dataframe(h)` "
                         "or get the missing combinations in your current `X_df` by running `MLForecast.get_missing_future(h, X_df)`."
                     )
-                    raise ValueError(msg)
-                drop_cols = [self.id_col, self.time_col, "_start", "_end"] + common
-                X_df = ufp.drop_columns(X_df, drop_cols)
-                if not X_df.shape[1]:
-                    # only statics were provided; a polars frame with no columns has no rows
+                X_df = ufp.sort(X_df, [order_col, self.time_col])
+                expected_order = np.repeat(np.arange(len(self.uids)), horizon)
+                expected_times = ufp.time_ranges(starts, self.freq, periods=horizon)
+                if (
+                    not np.array_equal(X_df[order_col].to_numpy(), expected_order)
+                    or not (X_df[self.time_col] == expected_times).all()
+                ):
+                    raise ValueError(
+                        "Found duplicate or unexpected inputs in X_df. "
+                        "It should have exactly one row per id and timestamp in the forecast horizon.\n"
+                        "You can get the expected structure by running `MLForecast.make_future_dataframe(h)`."
+                    )
+                if future_input_cols:
+                    X_df = ufp.drop_columns(
+                        X_df,
+                        [self.id_col, self.time_col, "_start", "_end", order_col],
+                    )
+                else:
                     X_df = None
             if getattr(self, "max_horizon", None) is None:
                 preds = self._predict_recursive(
@@ -2228,6 +2384,7 @@ class TimeSeries:
                     before_predict_callback=before_predict_callback,
                     after_predict_callback=after_predict_callback,
                     X_df=X_df,
+                    model_span=model_span,
                 )
             else:
                 preds = self._predict_multi(
@@ -2235,6 +2392,7 @@ class TimeSeries:
                     horizon=horizon,
                     before_predict_callback=before_predict_callback,
                     X_df=X_df,
+                    model_span=model_span,
                 )
             if self.target_transforms is not None:
                 if self._has_ga_target_tfms():
@@ -2352,10 +2510,13 @@ class TimeSeries:
         prev = (self.uids, self.last_dates, self.static_features_, self.ga)
         lag_snaps = self._lag_transform_snapshots()
         tfm_snaps = []
+        # the outer join above can make the sizes float, which the offset
+        # arithmetic in _advance_lag_transform_states needs as integers
+        appended_counts = sizes["counts"].to_numpy().astype(np.int64)
         try:
             if self.target_transforms is not None:
                 if self._has_ga_target_tfms():
-                    indptr = np.append(0, id_counts["counts"]).cumsum()
+                    indptr = np.append(0, appended_counts).cumsum()
                 transformed = df
                 for tfm in self.target_transforms:
                     tfm_snaps.append(copy.deepcopy(tfm))
@@ -2386,9 +2547,6 @@ class TimeSeries:
                     [self.static_features_, new_statics]
                 )
                 self.static_features_ = ufp.sort(self.static_features_, self.id_col)
-            # the outer join above can make the sizes float, which the offset
-            # arithmetic in _advance_lag_transform_states needs as integers
-            appended_counts = sizes["counts"].to_numpy().astype(np.int64)
             new_groups_mask = new_groups.to_numpy()
             prev_ga = self.ga
             self.ga = self.ga.append_several(

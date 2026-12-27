@@ -194,7 +194,7 @@ def test_dask_distributed_preprocess_weight_col_is_not_a_feature(
         assert "weight" not in ts.static_features_.columns
 
 
-def test_dask_distributed_preprocess_undeclared_weights_become_static(
+def test_dask_distributed_preprocess_undeclared_weights_become_features(
     small_ordered_series,
 ):
     """Counterpart to the test above: this is what the weight_col argument avoids."""
@@ -203,8 +203,9 @@ def test_dask_distributed_preprocess_undeclared_weights_become_static(
     partitioned = _make_partitioned_series(weighted, npartitions=2)
     fcst = DistributedMLForecast(models=[], freq="D", lags=[1])
 
-    with pytest.raises(ValueError, match="declared as a static feature"):
-        fcst.preprocess(partitioned).compute()
+    assert "weight" in fcst.preprocess(partitioned).compute().columns
+    for pickled_ts in fa.as_pandas(fcst._partition_results)["ts"]:
+        assert "weight" in cloudpickle.loads(pickled_ts).features_order_
 
 
 def test_dask_distributed_forecast_with_x_df():
@@ -297,12 +298,39 @@ def test_dask_to_local_transfer_checks_in_sample_windows(tmp_path):
         model.to_local().transfer(series, method).predict(3, level=[80])
 
 
+@pytest.mark.parametrize("refit", [True, False])
+def test_dask_cross_validation_drops_fitted_models(tmp_path, refit):
+    series = generate_daily_series(5, equal_ends=True, min_length=50, max_length=50)
+    fcst = DistributedMLForecast(
+        models=[DaskLGBMForecast(verbosity=-1, random_state=0, n_estimators=5)],
+        freq="D",
+        lags=[1, 2],
+    )
+    partitioned = _make_partitioned_series(series, npartitions=2)
+    fcst.fit(partitioned, static_features=[])
+    fcst.cross_validation(
+        partitioned,
+        n_windows=2,
+        h=3,
+        static_features=[],
+        refit=refit,
+    ).compute()
+    assert len(fcst.cv_models_) == (2 if refit else 1)
+    msg = "No fitted models found"
+    with pytest.raises(ValueError, match=msg):
+        fcst.predict(3)
+    with pytest.raises(ValueError, match=msg):
+        fcst.save(str(tmp_path))
+    with pytest.raises(ValueError, match=msg):
+        fcst.to_local()
+
+
 @pytest.mark.parametrize(
     "pooled_kwargs",
     [
         {"global_": True},
-        {"groupby": ["brand"]},
-        {"partition_by": ["promo"]},
+        {"bucket_by": ["brand"]},
+        {"bucket_by": ["unique_id", "promo"]},
     ],
 )
 def test_distributed_rejects_pooled_transforms(pooled_kwargs):

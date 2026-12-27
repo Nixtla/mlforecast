@@ -60,7 +60,7 @@ def _config(kind, engine="pandas"):
                 1: [
                     RollingMean(7),
                     RollingMean(7, global_=True),
-                    RollingMean(7, groupby=["static_0"]),
+                    RollingMean(7, bucket_by=["static_0"]),
                     ExpandingMean(global_=True),
                 ]
             },
@@ -92,13 +92,17 @@ def _assert_preds_equal(p1, p2):
 @pytest.mark.parametrize("kind", ["local", "pooled", "target_tfms"])
 def test_history_warmup_predict_parity(engine, kind):
     n_statics = 1 if kind == "pooled" else 0
+    statics = [f"static_{i}" for i in range(n_statics)]
     fitted = _new_fcst(kind, engine)
-    fitted.fit(_gen(engine, n_statics))
+    fitted.fit(_gen(engine, n_statics), static_features=statics)
     expected = fitted.predict(H)
 
     warmed = _new_fcst(kind, engine)
     warmed.models_ = fitted.models_
-    assert warmed.history_warmup(_gen(engine, n_statics)) is warmed
+    assert (
+        warmed.history_warmup(_gen(engine, n_statics), static_features=statics)
+        is warmed
+    )
     _assert_preds_equal(expected, warmed.predict(H))
 
 
@@ -106,22 +110,23 @@ def test_history_warmup_predict_parity(engine, kind):
 @pytest.mark.parametrize("kind", ["local", "pooled", "target_tfms"])
 def test_history_warmup_update_predict_parity(engine, kind):
     n_statics = 1 if kind == "pooled" else 0
+    statics = [f"static_{i}" for i in range(n_statics)]
     train, tail = _split_last(_gen(engine, n_statics), engine, days=3)
 
     fitted = _new_fcst(kind, engine)
-    fitted.fit(train)
+    fitted.fit(train, static_features=statics)
     fitted.update(tail)
     expected = fitted.predict(H)
 
     train, tail = _split_last(_gen(engine, n_statics), engine, days=3)
     warmed = _new_fcst(kind, engine)
     warmed.models_ = fitted.models_
-    warmed.history_warmup(train)
+    warmed.history_warmup(train, static_features=statics)
     warmed.update(tail)
     _assert_preds_equal(expected, warmed.predict(H))
 
 
-def test_history_warmup_partition_by():
+def test_history_warmup_bucket_by():
     series = _gen("pandas")
     # alternate promo daily so every 3-wide window has samples in both buckets
     series["promo"] = series["ds"].dt.dayofweek % 2
@@ -131,7 +136,7 @@ def test_history_warmup_partition_by():
             models=[LinearRegression()],
             freq="D",
             lags=[1],
-            lag_transforms={1: [RollingMean(3, partition_by=["promo"])]},
+            lag_transforms={1: [RollingMean(3, bucket_by=["unique_id", "promo"])]},
         )
 
     fitted = new_fcst()
@@ -292,7 +297,9 @@ def test_history_warmup_calibration_state_defaults():
         warmed.save(savedir)  # must not raise despite no calibration state
 
     calibrated = _new_fcst("local")
-    calibrated.fit(df.copy(), prediction_intervals=PredictionIntervals(n_windows=2))
+    calibrated.fit(
+        df.copy(), prediction_intervals=PredictionIntervals(n_windows=2, h=1)
+    )
     calibration_before = calibrated._calibration_
     calibrated.history_warmup(df.copy())
     assert calibrated._calibration_ is calibration_before

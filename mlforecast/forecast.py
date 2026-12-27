@@ -2,6 +2,7 @@ __all__ = ["MLForecast"]
 
 
 import copy
+import dataclasses
 import warnings
 import re
 from pathlib import Path
@@ -39,10 +40,14 @@ from mlforecast.core import (
     TimeSeries,
     _get_model_name,
     _name_models,
+    _get_dynamic_exog_cols,
+    _resolve_static_features,
     _validate_horizon_params,
 )
 
 from .grouped_array import GroupedArray
+from .hooks import Hook, _span, _stage
+from ._warnings import _warn
 
 if TYPE_CHECKING:
     from mlforecast.lgb_cv import LightGBMCV
@@ -58,17 +63,17 @@ from .conformal_prediction import (
     TransferMethod,
     TransferResult,
     TransferState,
-    _add_transfer_intervals,
-    _apply_scale_alignment,
+    _SignedSplit,
+    _assign_bounds,
+    _offsets,
     _floor_series_scales,
+    _residuals_by_series,
     _robust_scale_ratio,
     _raw_series_scales,
-    _rescale_interval_columns,
-    get_conformal_method,
-    compute_conformity_scores,
+    _signed_residuals,
+    _warn_biased,
 )
-
-_get_conformal_method = get_conformal_method  # backward compat
+from ._common.intervals import ResolvedIntervals, format_level, interval_quantiles
 
 
 def _ensure_h_int64(res):
@@ -104,11 +109,10 @@ def _check_scores_horizon(cs_h: int, h: int, fix_h: str) -> None:
             f"greater or equal to `h`. To fix it, {fix_h}."
         )
     if cs_h == 1 and h > 1:
-        warnings.warn(
+        _warn(
             "Prediction intervals are calculated using 1-step ahead cross-validation, "
             "with a constant width for all horizons. To vary the error by horizon, "
-            f"{fix_h}.",
-            UserWarning,
+            f"{fix_h}."
         )
 
 
@@ -194,8 +198,7 @@ def _frozen_backtest(
     for i, (cutoffs, train, valid) in enumerate(splits):
         if i == 0 and train_ends is not None:
             _check_out_of_sample(cutoffs, train_ends, id_col)
-        X_df = valid[[id_col, time_col, *future_cols]] if future_cols else None
-        preds = fcst._transfer(train, None).predict(h=h, X_df=X_df)
+        preds = fcst._transfer(train, None).predict(h=h, X_df=ts._future_inputs(valid))
         preds = ufp.join(preds, cutoffs, on=id_col, how="left")
         joined = ufp.join(
             valid[[id_col, time_col, target_col]],
@@ -236,7 +239,7 @@ class MLForecast:
         target_transforms: Optional[List[TargetTransform]] = None,
         lag_transforms_namer: Optional[Callable] = None,
         date_features_as_dummies: bool = False,
-        drop_auxiliary_columns: Union[bool, Sequence[str]] = True,
+        hooks: Optional[Sequence[Hook]] = None,
     ):
         """Forecasting pipeline
 
@@ -250,7 +253,7 @@ class MLForecast:
             target_transforms (list of transformers, optional): Transformations that will be applied to the target before computing the features and restored after the forecasting step. Defaults to None.
             lag_transforms_namer (callable, optional): Function that takes a transformation (either function or class), a lag and extra arguments and produces a name. Defaults to None.
             date_features_as_dummies (bool): If True, date features with a known finite range (e.g. `mlforecast.date_features.month`, 'dayofweek') are expanded into binary indicator columns named '{feature}_{value}' instead of being kept as ordinal integers. Defaults to False.
-            drop_auxiliary_columns (bool or list of str): Controls which columns used solely for grouping are excluded from the model feature matrix. True (default) drops all columns referenced in any groupby transform. False keeps all columns. A list of strings drops only the named columns explicitly. Changed in v1.0.4: default changed from False (keep all columns) to True (auto-drop groupby columns).
+            hooks (sequence of Hook, optional): Objects notified when each stage (preprocess, fit, fit_model, predict, cross_validation, ...) starts, ends or fails, e.g. `mlforecast.hooks.Profiler`. They're dropped when the forecaster is pickled or deep-copied. Defaults to None.
         """
         if not isinstance(models, dict) and not isinstance(models, list):
             models = [models]
@@ -260,6 +263,12 @@ class MLForecast:
         else:
             models_with_names = models
         self.models = models_with_names
+        hooks_error = "hooks must be a sequence of Hook instances"
+        if isinstance(hooks, Hook):
+            raise TypeError(hooks_error)
+        self.hooks = list(hooks or [])
+        if any(not isinstance(hook, Hook) for hook in self.hooks):
+            raise TypeError(hooks_error)
         num_threads = _resolve_num_threads(num_threads)
         self.ts = TimeSeries(
             freq=freq,
@@ -270,12 +279,23 @@ class MLForecast:
             target_transforms=target_transforms,
             lag_transforms_namer=lag_transforms_namer,
             date_features_as_dummies=date_features_as_dummies,
-            drop_auxiliary_columns=drop_auxiliary_columns,
         )
 
     @property
     def horizon_features_(self) -> Dict[int, List[str]]:
         return self.ts.horizon_features_
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items() if k != "hooks"}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.hooks = []
+
+    def __copy__(self) -> "MLForecast":
+        out = object.__new__(type(self))
+        out.__dict__.update(self.__dict__)
+        return out
 
     def __repr__(self):
         return (
@@ -365,21 +385,13 @@ class MLForecast:
         if validate_data:
             self._validate_data(df, id_col, time_col)
         else:
-            has_pooled = any(
-                getattr(v, "global_", False)
-                or getattr(v, "groupby", None)
-                or getattr(v, "partition_by", None)
-                for v in self.ts.transforms.values()
-            )
-            if has_pooled:
-                warnings.warn(
-                    "Pooled (global/groupby/partition_by) lag transforms assume "
+            if self.ts._get_pooled_features():
+                _warn(
+                    "Pooled (global_/bucket_by) lag transforms assume "
                     "a continuous, gap-free time grid. Data validation has been "
                     "disabled (validate_data=False), so timestamp gaps may "
                     "silently produce incorrect feature values. Consider "
-                    "enabling validation or pre-validating your data.",
-                    UserWarning,
-                    stacklevel=3,
+                    "enabling validation or pre-validating your data."
                 )
 
     def _get_dynamic_exog_cols(
@@ -388,22 +400,17 @@ class MLForecast:
         id_col: str,
         time_col: str,
         target_col: str,
-        static_features: Optional[List[str]] = None,
-        weight_col: Optional[str] = None,
+        static_features: Optional[List[str]],
+        weight_col: Optional[str],
+        non_feature_cols: Optional[List[str]],
     ) -> List[str]:
-        if static_features is None:
-            static_cols = set(c for c in df_columns if c not in (time_col, target_col))
-        else:
-            static_cols = set(static_features)
-            static_cols.add(id_col)
-        if weight_col is not None:
-            static_cols.discard(weight_col)
-        lag_cols = set(self.ts.transforms.keys())
-        date_cols = set(self.ts._date_feature_names)
-        exclude = static_cols | lag_cols | date_cols | {id_col, time_col, target_col}
-        if weight_col is not None:
-            exclude.add(weight_col)
-        return [c for c in df_columns if c not in exclude]
+        return _get_dynamic_exog_cols(
+            df_columns,
+            _resolve_static_features(static_features, df_columns, id_col, weight_col),
+            self.ts.features,
+            self.ts._dummy_date_sources,
+            (id_col, time_col, target_col, weight_col, *(non_feature_cols or [])),
+        )
 
     def _resolve_horizon_features(
         self,
@@ -417,6 +424,7 @@ class MLForecast:
         horizon_features: Optional[Dict[int, List[str]]],
         horizon_feature_templates: Optional[List[str]],
         weight_col: Optional[str],
+        non_feature_cols: Optional[List[str]],
     ) -> Dict[int, List[str]]:
         if horizon_features is not None and horizon_feature_templates is not None:
             raise ValueError(
@@ -441,6 +449,7 @@ class MLForecast:
             time_col=time_col,
             target_col=target_col,
             static_features=static_features,
+            non_feature_cols=non_feature_cols,
             weight_col=weight_col,
         )
         exog_col_set = set(exog_cols)
@@ -466,11 +475,9 @@ class MLForecast:
                         "Each value in `horizon_features` must be a list of column names."
                     )
                 if not cols:
-                    warnings.warn(
+                    _warn(
                         f"`horizon_features` includes an empty list for horizon {horizon}. "
-                        "This entry has no effect and can be removed.",
-                        UserWarning,
-                        stacklevel=2,
+                        "This entry has no effect and can be removed."
                     )
                 resolved[horizon] = list(dict.fromkeys(cols))
         else:
@@ -532,6 +539,7 @@ class MLForecast:
             )
         return resolved
 
+    @_stage("preprocess")
     def preprocess(
         self,
         df: DFType,
@@ -549,6 +557,8 @@ class MLForecast:
         as_numpy: bool = False,
         weight_col: Optional[str] = None,
         validate_data: bool = True,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> Union[DFType, Tuple[DFType, np.ndarray]]:
         """Add the features to `data`.
 
@@ -557,9 +567,9 @@ class MLForecast:
             id_col (str): Column that identifies each serie. Defaults to 'unique_id'.
             time_col (str): Column that identifies each timestep, its values can be timestamps or integers. Defaults to 'ds'.
             target_col (str): Column that contains the target. Defaults to 'y'.
-            static_features (list of str, optional): Names of the features that are static and will be repeated when forecasting. Defaults to None.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
-            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/groupby/partition_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
+            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
             max_horizon (int, optional): Train this many models, where each model will predict a specific horizon. Defaults to None.
             horizons (list of int, optional): Train models only for specific horizons (1-indexed). Mutually exclusive with max_horizon. Defaults to None.
             horizon_features (dict of int to list of str, optional): Explicit mapping of 1-indexed horizons to dynamic exogenous columns.
@@ -571,6 +581,7 @@ class MLForecast:
             as_numpy (bool): Cast features to numpy array. Only works for `return_X_y=True`. Defaults to False.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
             validate_data (bool): Run data quality validations before preprocessing. Warns about missing dates and raises on duplicate rows. Defaults to True.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
 
         Returns:
             DataFrame or tuple of pandas Dataframe and a numpy array: `df` plus added features and target(s).
@@ -583,6 +594,7 @@ class MLForecast:
             time_col=time_col,
             target_col=target_col,
             static_features=static_features,
+            non_feature_cols=non_feature_cols,
             max_horizon=max_horizon,
             horizons=horizons,
             horizon_features=horizon_features,
@@ -596,6 +608,7 @@ class MLForecast:
             time_col=time_col,
             target_col=target_col,
             static_features=static_features,
+            non_feature_cols=non_feature_cols,
             dropna=dropna,
             keep_last_n=keep_last_n,
             max_horizon=max_horizon,
@@ -623,6 +636,8 @@ class MLForecast:
         horizon_feature_templates: Optional[List[str]] = None,
         as_numpy: Optional[bool] = None,
         validate_data: bool = True,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "MLForecast":
         """Build the internal state from `df` without computing the features.
 
@@ -644,7 +659,7 @@ class MLForecast:
             id_col (str): Column that identifies each serie. Defaults to 'unique_id'.
             time_col (str): Column that identifies each timestep, its values can be timestamps or integers. Defaults to 'ds'.
             target_col (str): Column that contains the target. Defaults to 'y'.
-            static_features (list of str, optional): Names of the features that are static and will be repeated when forecasting. Defaults to None.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Inferred from the transforms when None. Defaults to None.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
             max_horizon (int, optional): Horizon the models were trained for when using one model per horizon. Leave None for recursive models; when None, any value from a previous fit is preserved. Defaults to None.
@@ -653,11 +668,14 @@ class MLForecast:
             horizon_feature_templates (list of str, optional): Template patterns for horizon-specific dynamic exogenous features, e.g. ['feature_h{h}']. Defaults to None.
             as_numpy (bool, optional): Whether prediction passes a numpy array to the model instead of a dataframe. When None, any value from a previous fit is preserved (False for a fresh instance). Defaults to None.
             validate_data (bool): Run data quality validations before warming up. Warns about missing dates and raises on duplicate rows. Defaults to True.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. When None, keeps the ones from the last fit that are in `df`; pass `[]` to make every column a feature. Defaults to None.
 
         Returns:
             MLForecast: Forecast object with the internal state built from `df`.
         """
         self._validate_data_or_warn(df, id_col, time_col, validate_data)
+        if non_feature_cols is None:
+            non_feature_cols = self.ts._kept_non_feature_cols(df)
         resolved_horizon_features = None
         if horizon_features is not None or horizon_feature_templates is not None:
             effective_max_horizon = max_horizon
@@ -671,6 +689,7 @@ class MLForecast:
                 time_col=time_col,
                 target_col=target_col,
                 static_features=static_features,
+                non_feature_cols=non_feature_cols,
                 max_horizon=effective_max_horizon,
                 horizons=horizons,
                 horizon_features=horizon_features,
@@ -690,6 +709,7 @@ class MLForecast:
                     time_col=time_col,
                     target_col=target_col,
                     static_features=static_features,
+                    non_feature_cols=non_feature_cols,
                     weight_col=weight_col,
                 )
             )
@@ -709,6 +729,7 @@ class MLForecast:
             time_col=time_col,
             target_col=target_col,
             static_features=static_features,
+            non_feature_cols=non_feature_cols,
             keep_last_n=keep_last_n,
             weight_col=weight_col,
             max_horizon=max_horizon,
@@ -724,6 +745,7 @@ class MLForecast:
         if self._transfer_ is not None:
             self._transfer_ = TransferState()
 
+    @_stage("fit_models")
     def fit_models(
         self,
         X: Union[DataFrame, np.ndarray, None] = None,
@@ -751,10 +773,16 @@ class MLForecast:
                 f"Valid model names are: {list(self.models)}."
             )
 
-        def fit_model(
-            model, X, y, weight_col, model_fit_kwargs: Optional[dict[str, Any]]
+        def fit_with_weights(
+            name,
+            model,
+            X,
+            y,
+            weight_col,
+            model_fit_kwargs: Optional[dict[str, Any]],
+            h: Optional[int] = None,
         ):
-            fit_kwargs = model_fit_kwargs or {}
+            fit_kwargs = dict(model_fit_kwargs or {})
             if weight_col is not None:
                 if isinstance(X, np.ndarray):
                     fit_kwargs["sample_weight"] = X[:, 0]
@@ -769,7 +797,18 @@ class MLForecast:
                 sample_weight = fit_kwargs.get("sample_weight")
                 if isinstance(sample_weight, pl_Series):
                     fit_kwargs["sample_weight"] = sample_weight.to_numpy()
-            return clone(model).fit(X, y, **fit_kwargs)
+            with _span(
+                self,
+                "fit_model",
+                name=name,
+                model=model,
+                X=X,
+                y=y,
+                fit_kwargs=fit_kwargs,
+                h=h,
+            ) as span:
+                span.result = clone(model).fit(X, y, **fit_kwargs)
+            return span.result
 
         self.models_: Dict[str, Union[BaseEstimator, Dict[int, BaseEstimator]]] = {}
 
@@ -782,8 +821,8 @@ class MLForecast:
                 # Create fresh generator for each model (generators are single-use)
                 horizon_gen = generator_factory()
                 for h, X_h, y_h in horizon_gen:
-                    fitted = fit_model(
-                        model, X_h, y_h, self.ts.weight_col, model_fit_kwargs
+                    fitted = fit_with_weights(
+                        name, model, X_h, y_h, self.ts.weight_col, model_fit_kwargs, h
                     )
                     self.models_[name][h] = fitted
         else:
@@ -793,42 +832,26 @@ class MLForecast:
             )
             for name, model in self.models.items():
                 model_fit_kwargs = models_fit_kwargs.get(name, None)
-                self.models_[name] = fit_model(
-                    model, X, y, self.ts.weight_col, model_fit_kwargs
+                self.models_[name] = fit_with_weights(
+                    name, model, X, y, self.ts.weight_col, model_fit_kwargs
                 )
         self._train_ends_ = _train_ends(self.ts)
         self._transfer_ = None
         return self
 
-    def _conformity_scores(
+    def _calibrate(
         self,
         df: DFType,
+        intervals: ResolvedIntervals,
         id_col: str,
         time_col: str,
         target_col: str,
-        static_features: Optional[List[str]] = None,
-        dropna: bool = True,
-        keep_last_n: Optional[int] = None,
-        max_horizon: Optional[int] = None,
-        horizons: Optional[List[int]] = None,
-        horizon_features: Optional[Dict[int, List[str]]] = None,
-        horizon_feature_templates: Optional[List[str]] = None,
-        n_windows: int = 2,
-        h: int = 1,
-        as_numpy: bool = False,
-    ) -> DFType:
-        """Compute conformity scores.
-
-        We need at least two cross validation errors to compute
-        quantiles for prediction intervals (`n_windows=2`).
-
-        The exception is raised by the PredictionIntervals data class.
-
-        In this simplest case, we assume the width of the interval
-        is the same for all the forecasting horizon (`h=1`).
-        """
+        **cv_kwargs: Any,
+    ) -> Calibration:
+        """Signed residuals of a cross validation that fits the models once."""
         min_size = ufp.counts_by_id(df, id_col)["counts"].min()
-        min_samples = h * n_windows + 1
+        h, n_windows = intervals.h, intervals.n_windows
+        min_samples = h + (n_windows - 1) * intervals.step_size + 1
         if min_size < min_samples:
             raise ValueError(
                 "Minimum required samples in each serie for the prediction intervals "
@@ -842,22 +865,29 @@ class MLForecast:
             df=df,
             n_windows=n_windows,
             h=h,
+            step_size=intervals.step_size,
             refit=False,
             id_col=id_col,
             time_col=time_col,
             target_col=target_col,
-            static_features=static_features,
-            dropna=dropna,
-            keep_last_n=keep_last_n,
-            max_horizon=max_horizon,
-            horizons=horizons,
-            horizon_features=horizon_features,
-            horizon_feature_templates=horizon_feature_templates,
             prediction_intervals=None,
-            as_numpy=as_numpy,
+            **cv_kwargs,
         )
-        return compute_conformity_scores(
-            cv_results, list(self.models.keys()), target_col
+        uids, residuals = _residuals_by_series(
+            cv_results, list(self.models.keys()), id_col, target_col, n_windows, h
+        )
+        source_scales = _raw_series_scales(
+            df=df,
+            id_col=id_col,
+            time_col=time_col,
+            target_col=target_col,
+            methods=("mad", "std"),
+        )
+        return Calibration(
+            residuals=residuals,
+            uids=uids,
+            method=intervals.method,
+            source_scales=source_scales,
         )
 
     def _invert_transforms_fitted(self, df: DFType) -> DFType:
@@ -937,7 +967,7 @@ class MLForecast:
         else:
             # Use the passed y array which has shape (n_rows, max_horizon)
             # y was already extracted from prep by _extract_X_y and contains expanded targets
-            exog_cols = self.ts._get_dynamic_exog_cols(self.ts.features_order_)
+            exog_cols = self.ts._dynamic_exog_cols
             common_exog_cols, horizon_exog_map = self.ts._split_horizon_exog_cols(
                 exog_cols, self.horizon_features_
             )
@@ -1096,108 +1126,142 @@ class MLForecast:
                 )
             train_df = self._fitted_train_df_
 
+        id_col = self.ts.id_col
+        time_col = self.ts.time_col
+        target_col = self.ts.target_col
+        dynamic = self.ts._future_input_cols
+        key_statics = [
+            c for c in self.ts._key_cols if c in self.ts.static_features_.columns
+        ]
+        used_cols = [id_col, time_col, target_col, *key_statics, *dynamic]
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(train_df, pd.DataFrame):
-            train_pd = train_df.copy()
+            train_pd = train_df[used_cols]
         else:
-            train_pd = train_df.to_pandas()
+            train_pd = train_df.select(used_cols).to_pandas()
 
         one_step = self.fcst_fitted_values_
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(one_step, pd.DataFrame):
-            one_step_pd = one_step[[self.ts.id_col, self.ts.time_col]].copy()
+            one_step_pd = one_step[[self.ts.id_col, self.ts.time_col]]
         else:
             one_step_pd = one_step.select(
                 [self.ts.id_col, self.ts.time_col]
             ).to_pandas()
 
-        id_col = self.ts.id_col
-        time_col = self.ts.time_col
-        target_col = self.ts.target_col
-        train_pd = train_pd.sort_values([id_col, time_col]).reset_index(drop=True)
-
-        valid_one_step_times = {
-            uid: set(group[time_col].tolist())
-            for uid, group in one_step_pd.groupby(id_col, observed=True)
-        }
-        static = [c for c in self.ts.static_features_.columns if c != id_col]
-        exclude = {id_col, time_col, target_col, *static}
-        if self.ts.weight_col is not None:
-            exclude.add(self.ts.weight_col)
-        dynamic = [c for c in train_pd.columns if c not in exclude]
+        got, expected = train_pd[time_col].dtype, one_step_pd[time_col].dtype
+        msg = (
+            "No rows of `train_df` match the (id, time) pairs with one-step "
+            "fitted values from `fit`."
+        )
+        got_dtypes = [train_df[c].dtype for c in (id_col, time_col)]
+        fit_dtypes = [self.fcst_fitted_values_[c].dtype for c in (id_col, time_col)]
+        if got_dtypes != fit_dtypes:
+            msg += (
+                f" Check that its `{id_col}` and `{time_col}` columns have the "
+                f"dtypes used in `fit` (got {got_dtypes[0]} and {got_dtypes[1]}, "
+                f"expected {fit_dtypes[0]} and {fit_dtypes[1]})."
+            )
+        # float -> int truncates
+        if pd.api.types.is_float_dtype(got) and not pd.api.types.is_float_dtype(
+            expected
+        ):
+            raise ValueError(msg)
+        if got != expected:
+            try:
+                train_pd[time_col] = train_pd[time_col].astype(expected)
+            except (TypeError, ValueError) as e:
+                raise ValueError(msg) from e
+        uids = self.ts.uids
+        if not isinstance(uids, pd.Index):
+            uids = pd.Index(uids.to_pandas())
+        uid_pos = uids.get_indexer(train_pd[id_col])
+        known = uid_pos >= 0
+        # series are matched to the fitted ones by value; unknown ids are skipped
+        if len(train_pd) and not known.any():
+            raise ValueError(msg)
+        if not known.all():
+            train_pd = train_pd[known]
+            uid_pos = uid_pos[known]
+        # follow fit's series order, whatever order train_df's encoding has
+        order = train_pd[time_col].argsort(kind="stable").to_numpy()
+        order = order[np.argsort(uid_pos[order], kind="stable")]
+        uid_pos = uid_pos[order]
+        train_pd = train_pd.take(order).reset_index(drop=True)
+        # take fit's id dtype and categories
+        train_pd[id_col] = uids.take(uid_pos)
+        has_value_all = pd.MultiIndex.from_frame(train_pd[[id_col, time_col]]).isin(
+            pd.MultiIndex.from_frame(one_step_pd)
+        )
+        # series with one-step values whose times all miss them
+        if not has_value_all.any() and one_step_pd[id_col].isin(train_pd[id_col]).any():
+            raise ValueError(msg)
+        _warn("Computing recursive fitted values for h>1 on demand can be slow.")
+        x_cols = [id_col, time_col, *dynamic]
+        obs_cols = [id_col, time_col, target_col, *dynamic]
         model_names = list(self.models_.keys())
         # pandas-only algorithm; converts to pandas at its boundary
         if isinstance(self.ts.static_features_, pd.DataFrame):
-            static_features_pd = self.ts.static_features_.copy(deep=True)
+            static_features_pd = self.ts.static_features_
         else:
             static_features_pd = self.ts.static_features_.to_pandas()
-
-        rows = []
-        for uid, group in train_pd.groupby(id_col, observed=True):
-            group = group.sort_values(time_col).reset_index(drop=True)
-            valid_uid_times = valid_one_step_times.get(uid, set())
-            if not valid_uid_times:
-                continue
-
-            valid_origins = []
-            for origin_idx in range(len(group) - h):
-                first_fcst_time = group.iloc[origin_idx + 1][time_col]
-                if first_fcst_time not in valid_uid_times:
-                    continue
-                valid_origins.append(origin_idx)
-            if not valid_origins:
+        bounds = np.flatnonzero(np.diff(uid_pos, prepend=-1, append=-1))
+        parts = []
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            group = train_pd.iloc[start:end]
+            # every step needs a one-step value: a dynamic key can send a step
+            # to a bucket whose feature is still NaN
+            has_value = has_value_all[start:end]
+            n_origins = max(len(group) - h, 0)
+            # missing[i] counts the steps before i without a one-step value
+            missing = np.concatenate([[0], np.cumsum(~has_value)])
+            ok = missing[h + 1 : h + 1 + n_origins] == missing[1 : 1 + n_origins]
+            valid_origins = np.flatnonzero(ok)
+            if not valid_origins.size:
                 continue
 
             # Fit once on the first valid origin and then move through origins with updates.
             first_origin = valid_origins[0]
             hist = group.iloc[: first_origin + 1]
-            hist = hist[[id_col, time_col, target_col, *dynamic]]
             # a one-series instance wearing the parent's statics and feature
-            # order, since `hist` carries neither
-            temp_ts = self.ts._clone_warm(hist, static_features=[id_col])
-            temp_ts.static_features_ = static_features_pd[
-                static_features_pd[id_col].eq(uid)
+            # order; `hist` only carries the static key columns
+            temp_ts = self.ts._clone_warm(
+                hist, static_features=[id_col, *key_statics], non_feature_cols=None
+            )
+            temp_ts.static_features_ = static_features_pd.iloc[
+                [uid_pos[start]]
             ].reset_index(drop=True)
             temp_ts.static_features = self.ts.static_features
             temp_ts.features_order_ = list(self.ts.features_order_)
 
+            obs_frame = group[obs_cols]
             current_origin = first_origin
+            preds_last: Dict[str, list] = {m: [] for m in model_names}
             for origin_idx in valid_origins:
                 if origin_idx > current_origin:
                     # Advance the state to the current origin with observed values.
-                    for update_idx in range(current_origin + 1, origin_idx + 1):
-                        obs = group.iloc[[update_idx]][[id_col, time_col, target_col]]
-                        temp_ts.update(obs)
+                    temp_ts.update(obs_frame.iloc[current_origin + 1 : origin_idx + 1])
                     current_origin = origin_idx
 
                 future = group.iloc[origin_idx + 1 : origin_idx + h + 1]
-                if future.shape[0] < h:
-                    continue
-                X_df = None
-                if dynamic:
-                    X_df = future[[id_col, time_col, *dynamic]]
+                X_df = future[x_cols] if dynamic else None
                 preds = temp_ts.predict(models=self.models_, horizon=h, X_df=X_df)
-                pred_last = preds.iloc[-1]
-                target_idx = origin_idx + h
-                row = {
-                    id_col: group.iloc[target_idx, group.columns.get_loc(id_col)],
-                    time_col: group.iloc[target_idx, group.columns.get_loc(time_col)],
-                    target_col: group.iloc[
-                        target_idx, group.columns.get_loc(target_col)
-                    ],
-                    "h": h,
-                }
                 for model_name in model_names:
-                    row[model_name] = pred_last[model_name]
-                rows.append(row)
+                    preds_last[model_name].append(preds[model_name].iloc[-1])
 
-        cols = [id_col, time_col, target_col, "h", *model_names]
-        if not rows:
+            targets = valid_origins + h
+            part = {
+                c: group[c].iloc[targets].reset_index(drop=True)
+                for c in (id_col, time_col, target_col)
+            }
+            parts.append(pd.DataFrame({**part, **preds_last, "h": h}))
+
+        if not parts:
+            cols = [id_col, time_col, target_col, *model_names, "h"]
             return pd.DataFrame(columns=cols)
-        result = pd.DataFrame(rows)[cols]
-        result = result.sort_values([id_col, time_col]).reset_index(drop=True)
-        return result
+        return pd.concat(parts, ignore_index=True)
 
+    @_stage("fit")
     def fit(
         self,
         df: DataFrame,
@@ -1218,6 +1282,8 @@ class MLForecast:
         models_fit_kwargs: Optional[dict[str, dict[str, Any]]] = None,
         validate_data: bool = True,
         cache_train_df: bool = True,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> "MLForecast":
         """Apply the feature engineering and train the models.
 
@@ -1226,9 +1292,9 @@ class MLForecast:
             id_col (str): Column that identifies each serie. Defaults to 'unique_id'.
             time_col (str): Column that identifies each timestep, its values can be timestamps or integers. Defaults to 'ds'.
             target_col (str): Column that contains the target. Defaults to 'y'.
-            static_features (list of str, optional): Names of the features that are static and will be repeated when forecasting. If `None`, will consider all columns (except id_col and time_col) as static. Defaults to None.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
-            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/groupby/partition_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
+            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
             max_horizon (int, optional): Train this many models, where each model will predict a specific horizon. Defaults to None.
             horizons (list of int, optional): Train models only for specific horizons (1-indexed). For example, `horizons=[7, 14]` trains models only for steps 7 and 14. Mutually exclusive with max_horizon. Defaults to None.
             horizon_features (dict of int to list of str, optional): Explicit mapping of 1-indexed horizons to dynamic exogenous columns.
@@ -1246,6 +1312,7 @@ class MLForecast:
                 `forecast_fitted_values(h>1)` can be called later for recursive models without
                 passing `train_df`. Disable this to avoid the memory overhead and pass
                 `train_df` directly to `forecast_fitted_values` when needed. Defaults to True.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
 
         Returns:
             MLForecast: Forecast object with series values and trained models.
@@ -1257,30 +1324,37 @@ class MLForecast:
         self.prediction_intervals = prediction_intervals
         self._calibration_ = None
         if prediction_intervals is not None:
-            scores = self._conformity_scores(
+            internal_horizons, known_h = _validate_horizon_params(max_horizon, horizons)
+            intervals = prediction_intervals.resolve(known_h)
+            if internal_horizons is not None and not set(range(intervals.h)) <= set(
+                internal_horizons
+            ):
+                fix = (
+                    f"Pass `PredictionIntervals(h=...)` with h <= {known_h}."
+                    if horizons is None
+                    else "Use `max_horizon` instead of `horizons`, or "
+                    "`PredictionIntervals(h=1)`."
+                )
+                raise ValueError(
+                    "Prediction intervals require a model for every step of their "
+                    f"`h`. {fix}"
+                )
+            self._calibration_ = self._calibrate(
                 df=df,
+                intervals=intervals,
                 id_col=id_col,
                 time_col=time_col,
                 target_col=target_col,
                 static_features=static_features,
+                non_feature_cols=non_feature_cols,
                 dropna=dropna,
                 keep_last_n=keep_last_n,
                 max_horizon=max_horizon,
                 horizons=horizons,
                 horizon_features=horizon_features,
                 horizon_feature_templates=horizon_feature_templates,
-                n_windows=prediction_intervals.n_windows,
-                h=prediction_intervals.h,
                 as_numpy=as_numpy,
             )
-            source_scales = _raw_series_scales(
-                df=df,
-                id_col=id_col,
-                time_col=time_col,
-                target_col=target_col,
-                methods=("mad", "std"),
-            )
-            self._calibration_ = Calibration(scores=scores, source_scales=source_scales)
         # When max_horizon or horizons is set, use generator factory approach
         if max_horizon is not None or horizons is not None:
             # Preprocess to get DataFrame with expanded targets
@@ -1290,6 +1364,7 @@ class MLForecast:
                 time_col=time_col,
                 target_col=target_col,
                 static_features=static_features,
+                non_feature_cols=non_feature_cols,
                 dropna=dropna,
                 keep_last_n=keep_last_n,
                 max_horizon=max_horizon,
@@ -1352,6 +1427,7 @@ class MLForecast:
                 time_col=time_col,
                 target_col=target_col,
                 static_features=static_features,
+                non_feature_cols=non_feature_cols,
                 dropna=dropna,
                 keep_last_n=keep_last_n,
                 max_horizon=max_horizon,
@@ -1403,7 +1479,9 @@ class MLForecast:
             level (list of ints or floats, optional): Confidence levels between 0 and 100 for prediction intervals. Defaults to None.
             h (int): Forecast horizon for fitted values. Defaults to 1.
                 For recursive models and ``h>1``, values are computed on demand and are not available
-                when global or grouped lag transforms are configured.
+                when global or grouped lag transforms are configured. A recursive ``h>1`` value is
+                returned only when each of its ``h`` steps has an ``h=1`` fitted value, so with
+                ``dropna=True`` steps whose features are null in ``fit`` are skipped.
             train_df (pandas or polars DataFrame, optional): Training data to use when computing
                 recursive fitted values for ``h>1`` on demand. Pass this to avoid caching a full
                 copy of the training data on the fitted object. Defaults to None.
@@ -1463,19 +1541,11 @@ class MLForecast:
             if h == 1:
                 res = self.fcst_fitted_values_
             else:
-                has_nonlocal = any(
-                    mode != "local" for mode, _, _ in self.ts._pooled_states
-                )
-                if has_nonlocal:
+                if self.ts._pools_across_series:
                     raise ValueError(
                         "On-demand recursive fitted values for `h>1` are not supported when using "
-                        "global or grouped lag transforms."
+                        f"pooled lag transforms whose bucket_by doesn't include '{self.ts.id_col}'."
                     )
-                warnings.warn(
-                    "Computing recursive fitted values for h>1 on demand can be slow.",
-                    UserWarning,
-                    stacklevel=2,
-                )
                 res_pd = self._compute_recursive_fitted_values_on_demand(
                     h, train_df=train_df
                 )
@@ -1484,6 +1554,11 @@ class MLForecast:
                     res = res_pd
                 else:
                     res = pl.from_pandas(res_pd)
+                # match h=1's dtypes, which the pandas round trip loses
+                id_col, time_col = self.ts.id_col, self.ts.time_col
+                for col in (id_col, time_col, self.ts.target_col, *self.models_):
+                    dtype = self.fcst_fitted_values_[col].dtype
+                    res = ufp.assign_columns(res, col, ufp.cast(res[col], dtype))
         if "h" not in res.columns:
             res = ufp.assign_columns(res, "h", np.int64(h))
         res = _ensure_h_int64(res)
@@ -1491,7 +1566,7 @@ class MLForecast:
             res = ufp.add_insample_levels(
                 res,
                 models=list(self.models_.keys()),
-                level=level,
+                level=[format_level(lv) for lv in level],
                 id_col=self.ts.id_col,
                 target_col=self.ts.target_col,
             )
@@ -1561,7 +1636,7 @@ class MLForecast:
         """Forecaster that uses the trained models to continue the series in `df`.
 
         Args:
-            df (pandas or polars DataFrame): Series data to continue from. Should have the same structure as the one used to fit the model, including any features.
+            df (pandas or polars DataFrame): Series data to continue from. Should have the same structure as the one used to fit the model, including any features and the `bucket_by` columns. Other columns listed in `non_feature_cols` at fit can be left out.
             method (Recalibration, ErrorScaling or ScaleAlignment, optional): How to compute the prediction intervals of the series in `df`, from `df` when `transfer` is called. The backtest windows of series seen during training (matched by id) must start after the end of their training data. Defaults to None (no prediction intervals).
 
         Returns:
@@ -1585,41 +1660,47 @@ class MLForecast:
         method: Optional[TransferMethod],
     ) -> "MLForecast":
         self._check_fitted()
+        ts = self.ts._clone_warm(df)
+        unseen = [c for c in ts.features_order_ if c not in self.ts.features_order_]
+        if unseen:
+            raise ValueError(
+                f"The following columns weren't seen during training: {unseen}."
+            )
         result = None if method is None else self._adapt(df, method)
-        out = self._with_ts(self.ts._clone_warm(df))
+        out = self._with_ts(ts)
         out.models_ = dict(self.models_)
         out._transfer_ = TransferState(result=result)
         return out
 
     def _adapt(self, df: DFType, method: TransferMethod) -> TransferResult:
         """Adapt the source calibration to `df`."""
-        pi = self.prediction_intervals
+        calibration = self._calibration_
         train_ends = self._train_ends_
         model_names = list(self.models.keys())
+        target_col = self.ts.target_col
         if isinstance(method, Recalibration):
             if method.h is not None:
                 h = method.h
-            elif pi is not None:
-                h = pi.h
+            elif calibration is not None:
+                h = calibration.h
             else:
                 raise ValueError(
                     "`Recalibration` requires that the model was fit with "
                     "`prediction_intervals=PredictionIntervals(...)` or an explicit "
                     "`Recalibration(h=...)`."
                 )
-            n_windows = method.n_windows or (pi.n_windows if pi is not None else 2)
+            n_windows = method.n_windows or (
+                calibration.n_windows if calibration is not None else 2
+            )
             backtest_results = _frozen_backtest(
                 self, df, n_windows, h, method.step_size, train_ends
             )
+            residuals = _signed_residuals(backtest_results, model_names, target_col)
             return TransferResult(
-                cs_df=compute_conformity_scores(
-                    backtest_results, model_names, self.ts.target_col, signed=True
-                ),
-                h=h,
-                signed=True,
+                residuals={m: r.reshape(-1, h) for m, r in residuals.items()},
+                method=_SignedSplit(),
             )
-        calibration = self._calibration_
-        if pi is None or calibration is None:
+        if calibration is None:
             raise ValueError(
                 f"`{type(method).__name__}` requires that the model was fit with "
                 "`prediction_intervals=PredictionIntervals(...)`."
@@ -1628,43 +1709,42 @@ class MLForecast:
             backtest_results = _frozen_backtest(
                 self,
                 df,
-                method.n_windows or pi.n_windows,
-                pi.h,
+                method.n_windows or calibration.n_windows,
+                calibration.h,
                 method.step_size,
                 train_ends,
             )
-            target_cs_df = compute_conformity_scores(
-                backtest_results, model_names, self.ts.target_col
-            )
-            scaled = ufp.copy_if_pandas(calibration.scores, deep=False)
+            target = _signed_residuals(backtest_results, model_names, target_col)
+            residuals = {}
             for model in model_names:
-                src = calibration.scores[model].to_numpy().astype(float)
-                tgt = target_cs_df[model].to_numpy().astype(float)
-                scaled = ufp.assign_columns(
-                    scaled, model, src * _robust_scale_ratio(src, tgt)
+                src = calibration.residuals[model]
+                ratio = _robust_scale_ratio(
+                    np.abs(src.ravel(), dtype=np.float64),
+                    np.abs(target[model], dtype=np.float64),
                 )
-            return TransferResult(cs_df=scaled, h=pi.h)
+                residuals[model] = src * ratio
+            return TransferResult(residuals=residuals, method=calibration.method)
         estimator = method.scale_estimator
         raw_target = _raw_series_scales(
-            df, self.ts.id_col, self.ts.time_col, self.ts.target_col, (estimator,)
+            df, self.ts.id_col, self.ts.time_col, target_col, (estimator,)
         )
-        target_scales = _floor_series_scales(
-            raw_target[estimator], floor_factor=1e-3, stacklevel=5
-        )
+        target_scales = _floor_series_scales(raw_target[estimator], floor_factor=1e-3)
         source_scales = _floor_series_scales(
             calibration.source_scales[estimator],
             floor_factor=1e-3,
-            stacklevel=5,
             kind="Training series",
         )
+        inv_scales = 1.0 / np.array([source_scales[uid] for uid in calibration.uids])
         return TransferResult(
-            cs_df=_apply_scale_alignment(
-                calibration.scores, model_names, self.ts.id_col, source_scales
-            ),
-            h=pi.h,
+            residuals={
+                m: r * inv_scales[:, None, None]
+                for m, r in calibration.residuals.items()
+            },
+            method=calibration.method,
             target_scales=target_scales,
         )
 
+    @_stage("predict")
     def predict(
         self,
         h: int,
@@ -1704,24 +1784,40 @@ class MLForecast:
             after_predict_callback=after_predict_callback,
             X_df=X_df,
             ids=ids,
+            model_span=lambda name, model: _span(
+                self, "predict_model", name=name, model=model
+            ),
         )
         if level is not None:
             if state is not None:
                 assert state.result is not None
                 forecasts = self._add_intervals_from_transfer(
-                    forecasts, state.result, sorted(level), h
+                    forecasts, state.result, level, h
                 )
-            elif self._calibration_ is None or self.prediction_intervals is None:
+            elif self._calibration_ is None:
                 warn_msg = (
                     "Please rerun the `fit` method passing a proper value "
                     "to prediction intervals to compute them."
                 )
-                warnings.warn(warn_msg, UserWarning)
+                _warn(warn_msg)
             else:
-                forecasts = self._add_intervals_from_fit(
-                    forecasts, sorted(level), h, ids
-                )
+                forecasts = self._add_intervals_from_fit(forecasts, level, h)
         return forecasts
+
+    def _series_ids(
+        self, forecasts: DFType, h: int, cs_h: int
+    ) -> Tuple[List[Any], int]:
+        """Ids of the series in `forecasts` and their number of consecutive rows each."""
+        ids = nw.from_native(forecasts[self.ts.id_col], series_only=True)
+        uids = ids.unique(maintain_order=True).to_list()
+        n_steps = len(ids) // max(len(uids), 1)
+        if len(uids) * n_steps != len(ids) or (n_steps != h and cs_h != 1):
+            raise ValueError(
+                "Prediction intervals require a forecast for every step of the "
+                "horizon, which models trained only for some `horizons` don't produce. "
+                "Calibrate with `PredictionIntervals(h=1)` for intervals of constant width."
+            )
+        return uids, n_steps
 
     def _add_intervals_from_transfer(
         self,
@@ -1730,88 +1826,75 @@ class MLForecast:
         level: List[Union[int, float]],
         h: int,
     ) -> DFType:
-        if result.signed:
-            fix_h = "pass `Recalibration(h=h)` to `transfer`"
-            method = "signed"
-        else:
-            assert self.prediction_intervals is not None
-            fix_h = _REFIT_FIX_H
-            method = self.prediction_intervals.method
-        _check_scores_horizon(result.h, h, fix_h)
-        model_names = list(self.models.keys())
-        # the scores are pooled over the calibration set, so `ids` only selects
-        # which forecasts to return
-        forecasts = _add_transfer_intervals(
-            forecasts,
-            result.cs_df,
-            model_names=model_names,
-            level=level,
-            horizon=h,
-            cs_h=result.h,
-            method=method,
+        fix_h = (
+            "pass `Recalibration(h=h)` to `transfer`" if result.signed else _REFIT_FIX_H
         )
-        if result.target_scales is None:
-            return forecasts
-        # Per-series σ_tgt scaling: multiply interval half-widths by σ_tgt_j.
-        # Scores are already normalized by σ_src_i, so quantiles are on the
-        # normalized scale; rescaling by σ_tgt_j gives per-series correct widths.
-        codes, uniques = pd.factorize(forecasts[self.ts.id_col].to_numpy())
-        missing = [uid for uid in uniques if uid not in result.target_scales]
-        if missing:
-            raise ValueError(
-                f"Series {missing} were added after `transfer`, so they "
-                "have no scale estimate. Call `transfer` with their "
-                "history to compute their prediction intervals."
+        _check_scores_horizon(result.h, h, fix_h)
+        ids, n_steps = self._series_ids(forecasts, h, result.h)
+        scales = None
+        if result.target_scales is not None:
+            missing = [uid for uid in ids if uid not in result.target_scales]
+            if missing:
+                raise ValueError(
+                    f"Series {missing} were added after `transfer`, so they "
+                    "have no scale estimate. Call `transfer` with their "
+                    "history to compute their prediction intervals."
+                )
+            scales = np.array([result.target_scales[uid] for uid in ids])[:, None]
+        quantiles = interval_quantiles(level)
+        forecasts = ufp.copy_if_pandas(forecasts, deep=False)
+        for model in self.models:
+            # the residuals are pooled over the calibration set, so the
+            # offsets from the point forecast are the same for every series
+            residuals = result.residuals[model]
+            offsets = _offsets(
+                result.method,
+                residuals.reshape(1, -1, residuals.shape[-1]),
+                quantiles,
+                n_steps,
             )
-        sigma_tgt = np.array(
-            [result.target_scales[uid] for uid in uniques], dtype=float
-        )[codes]
-        return _rescale_interval_columns(forecasts, model_names, level, sigma_tgt)
+            if result.signed:
+                _warn_biased(offsets[:, 0], level)
+            mean = forecasts[model].to_numpy().reshape(len(ids), n_steps)
+            if scales is not None:
+                offsets = offsets * scales
+            bounds = offsets + mean
+            forecasts = _assign_bounds(forecasts, model, level, bounds)
+        return forecasts
 
     def _add_intervals_from_fit(
         self,
         forecasts: DFType,
         level: List[Union[int, float]],
         h: int,
-        ids: Optional[List[str]],
     ) -> DFType:
         calibration = self._calibration_
-        pi = self.prediction_intervals
-        assert calibration is not None and pi is not None
-        scores = calibration.scores
-        cs_ids = set(
-            nw.from_native(scores, eager_only=True)[self.ts.id_col].unique().to_list()
-        )
-        if ids is None:
-            if cs_ids != set(self.ts.uids):
-                raise ValueError(
-                    "Prediction intervals were calibrated on a different set of series "
-                    "than the current forecasting state. Please rerun `fit` before "
-                    "requesting intervals."
-                )
-            n_series = self.ts.ga.n_groups
-        else:
-            missing_ids = set(ids) - cs_ids
-            if missing_ids:
-                raise ValueError(
-                    "Prediction intervals are only available for series seen during "
-                    f"interval calibration. Missing ids: {missing_ids}."
-                )
-            scores = ufp.filter_with_mask(
-                scores, ufp.is_in(scores[self.ts.id_col], ids)
+        assert calibration is not None
+        _check_scores_horizon(calibration.h, h, _REFIT_FIX_H)
+        ids, n_steps = self._series_ids(forecasts, h, calibration.h)
+        idxs = pd.Index(calibration.uids).get_indexer(ids)
+        if (idxs < 0).any():
+            missing = [uid for uid, i in zip(ids, idxs) if i < 0]
+            raise ValueError(
+                "Prediction intervals are only available for series seen during "
+                f"interval calibration. Missing ids: {missing}."
             )
-            n_series = len(ids)
-        _check_scores_horizon(pi.h, h, _REFIT_FIX_H)
-        return _get_conformal_method(pi.method)(
-            forecasts,
-            scores,
-            model_names=list(self.models.keys()),
-            level=level,
-            cs_h=pi.h,
-            cs_n_windows=pi.n_windows,
-            n_series=n_series,
-            horizon=h,
+        same_order = (
+            idxs.size == len(calibration.uids) and (idxs == np.arange(idxs.size)).all()
         )
+        quantiles = interval_quantiles(level)
+        forecasts = ufp.copy_if_pandas(forecasts, deep=False)
+        for model in self.models:
+            residuals = calibration.residuals[model]
+            if residuals.shape[-1] != 1:
+                residuals = residuals[..., :n_steps]
+            if not same_order:
+                residuals = residuals[idxs]
+            mean = forecasts[model].to_numpy().reshape(len(ids), n_steps)
+            offsets = _offsets(calibration.method, residuals, quantiles, n_steps)
+            bounds = offsets + mean
+            forecasts = _assign_bounds(forecasts, model, level, bounds)
+        return forecasts
 
     def _add_intervals_to_calibrated(
         self, forecasts: DFType, level: List[Union[int, float]], h: int
@@ -1821,17 +1904,15 @@ class MLForecast:
         Also returns the ids of the series without intervals."""
         assert self._calibration_ is not None
         id_col = self.ts.id_col
-        scores_ids = self._calibration_.scores[id_col]
-        cs_ids = nw.from_native(scores_ids, series_only=True).unique().to_list()
-        calibrated = ufp.is_in(forecasts[id_col], cs_ids)
+        calibrated = ufp.is_in(forecasts[id_col], self._calibration_.uids)
         seen = ufp.filter_with_mask(forecasts, calibrated)
-        ids = nw.from_native(seen[id_col], series_only=True).unique(maintain_order=True)
-        seen = self._add_intervals_from_fit(seen, level, h, ids.to_list())
+        seen = self._add_intervals_from_fit(seen, level, h)
         unseen = ufp.filter_with_mask(forecasts, ~calibrated)
         unseen_ids = nw.from_native(unseen[id_col], series_only=True)
         out = nw.concat([nw.from_native(seen), nw.from_native(unseen)], how="diagonal")
         return out.to_native(), unseen_ids.unique(maintain_order=True).to_list()
 
+    @_stage("cross_validation")
     def cross_validation(
         self,
         df: DFType,
@@ -1858,6 +1939,8 @@ class MLForecast:
         as_numpy: bool = False,
         weight_col: Optional[str] = None,
         validate_data: bool = True,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> DFType:
         """Perform time series cross validation.
         Creates `n_windows` splits where each window has `h` test periods,
@@ -1871,9 +1954,9 @@ class MLForecast:
             time_col (str): Column that identifies each timestep, its values can be timestamps or integers. Defaults to 'ds'.
             target_col (str): Column that contains the target. Defaults to 'y'.
             step_size (int, optional): Step size between each cross validation window. If None it will be equal to `h`. Defaults to None.
-            static_features (list of str, optional): Names of the features that are static and will be repeated when forecasting. Defaults to None.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting. Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
-            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/groupby/partition_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
+            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it. Defaults to None.
             max_horizon (int, optional): Train this many models, where each model will predict a specific horizon. Defaults to None.
             horizons (list of int, optional): Train models only for specific horizons (1-indexed). Mutually exclusive with max_horizon. Defaults to None.
             horizon_features (dict of int to list of str, optional): Explicit mapping of 1-indexed horizons to dynamic exogenous columns.
@@ -1891,6 +1974,7 @@ class MLForecast:
             as_numpy (bool): Cast features to numpy array. Defaults to False.
             weight_col (str, optional): Column that contains the sample weights. Defaults to None.
             validate_data (bool): Run data quality validations on the full dataset before cross-validation. Warns about missing dates and raises on duplicate rows. Defaults to True.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Not remembered between calls: pass it again to `cross_validation` or a later `fit`. Defaults to None (every column is a feature).
 
         Returns:
             pandas or polars DataFrame: Predictions for each window with the series id, timestamp, last train date, target value and predictions from each model.
@@ -1900,6 +1984,8 @@ class MLForecast:
         if validate_data:
             self._validate_data(df, id_col, time_col)
 
+        if prediction_intervals is not None and prediction_intervals.h is None:
+            prediction_intervals = dataclasses.replace(prediction_intervals, h=h)
         results = []
         cv_models = []
         cv_fitted_values = []
@@ -1915,164 +2001,164 @@ class MLForecast:
             input_size=input_size,
         )
         for i_window, (cutoffs, train, valid) in enumerate(splits):
-            should_fit = i_window == 0 or (refit > 0 and i_window % refit == 0)
-            if should_fit:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore",
-                        message="Pooled.*validate_data",
-                        category=UserWarning,
-                    )
-                    self.fit(
-                        train,
-                        id_col=id_col,
-                        time_col=time_col,
-                        target_col=target_col,
-                        static_features=static_features,
-                        dropna=dropna,
-                        keep_last_n=keep_last_n,
-                        max_horizon=max_horizon,
-                        horizons=horizons,
-                        horizon_features=horizon_features,
-                        horizon_feature_templates=horizon_feature_templates,
-                        prediction_intervals=prediction_intervals,
-                        fitted=fitted,
-                        as_numpy=as_numpy,
-                        weight_col=weight_col,
-                        validate_data=False,
-                    )
-                cv_models.append(self.models_)
-                if fitted:
-                    cv_fitted_values.append(
-                        ufp.assign_columns(self.fcst_fitted_values_, "fold", i_window)
-                    )
-            if fitted and not should_fit:
-                if self.ts.target_transforms is not None:
-                    for tfm in self.ts.target_transforms:
-                        if hasattr(tfm, "store_fitted"):
-                            tfm.store_fitted = True
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore",
-                        message="Pooled.*validate_data",
-                        category=UserWarning,
-                    )
-                    prep = self.preprocess(
-                        train,
-                        id_col=id_col,
-                        time_col=time_col,
-                        target_col=target_col,
-                        static_features=static_features,
-                        dropna=dropna,
-                        keep_last_n=keep_last_n,
-                        max_horizon=max_horizon,
-                        horizons=horizons,
-                        horizon_features=horizon_features,
-                        horizon_feature_templates=horizon_feature_templates,
-                        return_X_y=False,
-                        weight_col=weight_col,
-                        validate_data=False,
-                    )
-                assert not isinstance(prep, tuple)
-                effective_max_horizon = self.ts.max_horizon
-                base = prep[[id_col, time_col]]
-                train_X, train_y = self._extract_X_y(prep, target_col, weight_col)
-                if as_numpy:
-                    train_X = ufp.to_numpy(train_X)
-                del prep
-                fitted_values = self._compute_fitted_values(
-                    base=base,
-                    X=train_X,
-                    y=train_y,
-                    id_col=id_col,
-                    time_col=time_col,
-                    target_col=target_col,
-                    max_horizon=effective_max_horizon,
-                    weight_col=weight_col,
-                    original_df=train if effective_max_horizon is not None else None,
-                )
-                fitted_values = ufp.assign_columns(fitted_values, "fold", i_window)
-                cv_fitted_values.append(fitted_values)
-            static = [c for c in self.ts.static_features_.columns if c != id_col]
-            dynamic = [
-                c
-                for c in valid.columns
-                if c not in static + [id_col, time_col, target_col]
-            ]
-            if dynamic:
-                X_df: Optional[DataFrame] = ufp.drop_columns(
-                    valid, static + [target_col]
-                )
-            else:
-                X_df = None
-            if should_fit:
-                fcst = self
-            else:
-                fcst = self._with_ts(self.ts._clone_warm(train))
-            frozen_intervals = (
-                not should_fit and level is not None and self._calibration_ is not None
-            )
-            with warnings.catch_warnings():
-                if not should_fit:
-                    # the window that was fit already emitted these warnings
-                    for message in (
-                        "Prediction intervals are calculated using 1-step",
-                        "Please rerun the `fit` method",
-                    ):
+            with _span(self, "cv_window", i_window=i_window, cutoffs=cutoffs) as span:
+                should_fit = i_window == 0 or (refit > 0 and i_window % refit == 0)
+                if should_fit:
+                    with warnings.catch_warnings():
                         warnings.filterwarnings(
-                            "ignore", message=message, category=UserWarning
+                            "ignore",
+                            message="Pooled.*validate_data",
+                            category=UserWarning,
                         )
-                y_pred = fcst.predict(
-                    h=h,
-                    before_predict_callback=before_predict_callback,
-                    after_predict_callback=after_predict_callback,
-                    level=None if frozen_intervals else level,
-                    X_df=X_df,
-                )
-                if frozen_intervals:
-                    assert level is not None
-                    y_pred, unseen_ids = fcst._add_intervals_to_calibrated(
-                        y_pred, sorted(level), h
+                        self.fit(
+                            train,
+                            id_col=id_col,
+                            time_col=time_col,
+                            target_col=target_col,
+                            static_features=static_features,
+                            non_feature_cols=non_feature_cols,
+                            dropna=dropna,
+                            keep_last_n=keep_last_n,
+                            max_horizon=max_horizon,
+                            horizons=horizons,
+                            horizon_features=horizon_features,
+                            horizon_feature_templates=horizon_feature_templates,
+                            prediction_intervals=prediction_intervals,
+                            fitted=fitted,
+                            as_numpy=as_numpy,
+                            weight_col=weight_col,
+                            validate_data=False,
+                        )
+                    cv_models.append(self.models_)
+                    if fitted:
+                        cv_fitted_values.append(
+                            ufp.assign_columns(
+                                self.fcst_fitted_values_, "fold", i_window
+                            )
+                        )
+                if fitted and not should_fit:
+                    if self.ts.target_transforms is not None:
+                        for tfm in self.ts.target_transforms:
+                            if hasattr(tfm, "store_fitted"):
+                                tfm.store_fitted = True
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message="Pooled.*validate_data",
+                            category=UserWarning,
+                        )
+                        prep = self.preprocess(
+                            train,
+                            id_col=id_col,
+                            time_col=time_col,
+                            target_col=target_col,
+                            static_features=static_features,
+                            non_feature_cols=non_feature_cols,
+                            dropna=dropna,
+                            keep_last_n=keep_last_n,
+                            max_horizon=max_horizon,
+                            horizons=horizons,
+                            horizon_features=horizon_features,
+                            horizon_feature_templates=horizon_feature_templates,
+                            return_X_y=False,
+                            weight_col=weight_col,
+                            validate_data=False,
+                        )
+                    assert not isinstance(prep, tuple)
+                    effective_max_horizon = self.ts.max_horizon
+                    base = prep[[id_col, time_col]]
+                    train_X, train_y = self._extract_X_y(prep, target_col, weight_col)
+                    if as_numpy:
+                        train_X = ufp.to_numpy(train_X)
+                    del prep
+                    fitted_values = self._compute_fitted_values(
+                        base=base,
+                        X=train_X,
+                        y=train_y,
+                        id_col=id_col,
+                        time_col=time_col,
+                        target_col=target_col,
+                        max_horizon=effective_max_horizon,
+                        weight_col=weight_col,
+                        original_df=train
+                        if effective_max_horizon is not None
+                        else None,
                     )
-                    uncalibrated.update(dict.fromkeys(unseen_ids))
-            y_pred = ufp.join(y_pred, cutoffs, on=id_col, how="left")
-            result = ufp.join(
-                valid[[id_col, time_col, target_col]],
-                y_pred,
-                on=[id_col, time_col],
-            )
-            sort_idxs = ufp.maybe_compute_sort_indices(result, id_col, time_col)
-            if sort_idxs is not None:
-                result = ufp.take_rows(result, sort_idxs)
-            # Calculate expected rows accounting for sparse horizons
-            internal_horizons = self.ts._horizons
-            full_range = (
-                list(range(self.ts.max_horizon)) if self.ts.max_horizon else None
-            )
-            is_sparse = (
-                internal_horizons is not None and internal_horizons != full_range
-            )
-            if is_sparse:
-                # Sparse horizons: expect only predictions for trained horizons <= h
-                assert internal_horizons is not None
-                n_trained_horizons = sum(th < h for th in internal_horizons)
-                n_series = nw.from_native(valid[id_col], series_only=True).n_unique()
-                expected_rows = n_trained_horizons * n_series
-            else:
-                expected_rows = valid.shape[0]
-            if result.shape[0] < expected_rows:
-                raise ValueError(
-                    "Cross validation result produced less results than expected. "
-                    "Please verify that the frequency set on the MLForecast constructor matches your series' "
-                    "and that there aren't any missing periods."
+                    fitted_values = ufp.assign_columns(fitted_values, "fold", i_window)
+                    cv_fitted_values.append(fitted_values)
+                X_df = self.ts._future_inputs(valid)
+                if should_fit:
+                    fcst = self
+                else:
+                    fcst = self._with_ts(self.ts._clone_warm(train))
+                frozen_intervals = (
+                    not should_fit
+                    and level is not None
+                    and self._calibration_ is not None
                 )
+                with warnings.catch_warnings():
+                    if not should_fit:
+                        # the window that was fit already emitted these warnings
+                        for message in (
+                            "Prediction intervals are calculated using 1-step",
+                            "Please rerun the `fit` method",
+                        ):
+                            warnings.filterwarnings(
+                                "ignore", message=message, category=UserWarning
+                            )
+                    y_pred = fcst.predict(
+                        h=h,
+                        before_predict_callback=before_predict_callback,
+                        after_predict_callback=after_predict_callback,
+                        level=None if frozen_intervals else level,
+                        X_df=X_df,
+                    )
+                    if frozen_intervals:
+                        assert level is not None
+                        y_pred, unseen_ids = fcst._add_intervals_to_calibrated(
+                            y_pred, level, h
+                        )
+                        uncalibrated.update(dict.fromkeys(unseen_ids))
+                y_pred = ufp.join(y_pred, cutoffs, on=id_col, how="left")
+                result = ufp.join(
+                    valid[[id_col, time_col, target_col]],
+                    y_pred,
+                    on=[id_col, time_col],
+                )
+                sort_idxs = ufp.maybe_compute_sort_indices(result, id_col, time_col)
+                if sort_idxs is not None:
+                    result = ufp.take_rows(result, sort_idxs)
+                # Calculate expected rows accounting for sparse horizons
+                internal_horizons = self.ts._horizons
+                full_range = (
+                    list(range(self.ts.max_horizon)) if self.ts.max_horizon else None
+                )
+                is_sparse = (
+                    internal_horizons is not None and internal_horizons != full_range
+                )
+                if is_sparse:
+                    # Sparse horizons: expect only predictions for trained horizons <= h
+                    assert internal_horizons is not None
+                    n_trained_horizons = sum(th < h for th in internal_horizons)
+                    n_series = nw.from_native(
+                        valid[id_col], series_only=True
+                    ).n_unique()
+                    expected_rows = n_trained_horizons * n_series
+                else:
+                    expected_rows = valid.shape[0]
+                if result.shape[0] < expected_rows:
+                    raise ValueError(
+                        "Cross validation result produced less results than expected. "
+                        "Please verify that the frequency set on the MLForecast constructor matches your series' "
+                        "and that there aren't any missing periods."
+                    )
+                span.result = result
             results.append(result)
         if uncalibrated:
-            warnings.warn(
+            _warn(
                 "The prediction intervals of the windows that aren't refit use the "
                 "conformity scores of the last fit, which didn't calibrate series "
-                f"{list(uncalibrated)}. Their intervals are missing.",
-                UserWarning,
+                f"{list(uncalibrated)}. Their intervals are missing."
             )
         del self.models_
         self.cv_models_ = cv_models

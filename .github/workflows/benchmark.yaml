@@ -1,0 +1,79 @@
+name: benchmark
+
+# On request: add the `benchmark` label to a PR, or run it by hand with a baseline
+# ref, to compare fit/predict/cross_validation time and peak memory. Fails when a
+# phase regresses by more than 5%. Pushes don't rerun it: remove the label and add
+# it again.
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: "Commit, tag or branch to compare against (default: main)"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark'
+    # at job level, so a run skipped for an unrelated label doesn't cancel this one
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.baseline }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          # the baseline commit has to be reachable
+          fetch-depth: 0
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # 7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      # the baseline package is imported through PYTHONPATH, ahead of the editable
+      # install, so both sides run under this harness and these dependencies
+      - name: Export the baseline
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          if [ -n "$BASELINE" ]; then
+            ref="$BASELINE"
+            # only the checked-out branch exists locally
+            git rev-parse -q --verify "$ref^{commit}" > /dev/null || ref="origin/$ref"
+          elif [ "${{ github.event_name }}" = pull_request ]; then
+            # the main the PR was merged onto for this run
+            ref=HEAD^1
+          else
+            ref=origin/main
+          fi
+          echo "comparing against $ref ($(git rev-parse "$ref"))"
+          mkdir "$RUNNER_TEMP/baseline"
+          git archive "$ref" mlforecast | tar -x -C "$RUNNER_TEMP/baseline"
+
+      # alternating evens out drift on the runner; each file collects every sample
+      - name: Measure
+        run: |
+          for _ in 1 2; do
+            uv run --no-sync python tests/perf_baseline.py --append perf_pr.json
+            PYTHONPATH="$RUNNER_TEMP/baseline" uv run --no-sync python tests/perf_baseline.py --append perf_base.json
+          done
+
+      - name: Check the base side imported the baseline
+        run: jq -e --arg dir "$RUNNER_TEMP/baseline/" '.mlforecast | startswith($dir)' perf_base.json
+
+      - name: Compare
+        run: uv run --no-sync python tests/perf_compare.py perf_base.json perf_pr.json

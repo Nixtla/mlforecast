@@ -316,7 +316,7 @@ cv4.setup(
 ```
 
 ``` text
-LightGBMCV(freq=1, lag_features=['lag24', 'lag48', 'lag72', 'lag96', 'lag120', 'lag144', 'lag168'], date_features=[], num_threads=1, bst_threads=8)
+LightGBMCV(freq=1, lag_features=['lag24', 'lag48', 'lag72', 'lag96', 'lag120', 'lag144', 'lag168'], date_features=[], num_threads=8)
 ```
 
 Once we have this we can call `partial_fit` to only train for some

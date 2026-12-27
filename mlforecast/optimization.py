@@ -2,7 +2,6 @@ __all__ = ["mlforecast_objective"]
 
 
 import copy
-import warnings
 from typing import Any, Callable, Dict, Optional, Union, List, Tuple
 
 import narwhals as nw
@@ -15,6 +14,7 @@ from utilsforecast.compat import DataFrame
 from . import MLForecast
 from .compat import CatBoostRegressor
 from .core import Freq
+from ._warnings import _warn
 
 _TrialToConfig = Callable[[optuna.Trial], Dict[str, Any]]
 CVSplit = Tuple[DataFrame, DataFrame, DataFrame]
@@ -29,10 +29,9 @@ def _get_categorical_static_features(
         feature for feature in static_features if feature not in df.columns
     ]
     if missing_features:
-        warnings.warn(
+        _warn(
             "Ignoring unrecognized static features not found in the dataframe: "
-            f"{missing_features}.",
-            UserWarning,
+            f"{missing_features}."
         )
     static_features = [feature for feature in static_features if feature in df.columns]
     schema = nw.from_native(df, eager_only=True).schema
@@ -101,7 +100,12 @@ def mlforecast_objective(
             return float("inf")
         model_copy = clone(model)
         model_params = config["model_params"]
-        static_features = config["mlf_fit_params"].get("static_features", [])
+        non_features = set(config["mlf_fit_params"].get("non_feature_cols") or [])
+        static_features = [
+            c
+            for c in config["mlf_fit_params"].get("static_features") or []
+            if c not in non_features
+        ]
         if (
             static_features
             and isinstance(model, CatBoostRegressor)
@@ -143,17 +147,10 @@ def mlforecast_objective(
                     weight_col=weight_col,
                     **config["mlf_fit_params"],
                 )
-            static_cols = [c for c in mlf.ts.static_features_.columns if c != id_col]
             id_cols = [id_col, time_col, target_col]
             if weight_col is not None:
                 id_cols.append(weight_col)
-            dynamic = [c for c in valid.columns if c not in static_cols + id_cols]
-            if dynamic:
-                X_df: Optional[DataFrame] = ufp.drop_columns(
-                    valid, static_cols + [target_col]
-                )
-            else:
-                X_df = None
+            X_df = mlf.ts._future_inputs(valid)
             if should_fit:
                 fcst = mlf
             else:

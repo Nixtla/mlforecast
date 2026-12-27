@@ -2,11 +2,9 @@ __all__ = ["LightGBMCV"]
 
 
 import copy
-import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
-import warnings
 
 import lightgbm as lgb
 import numpy as np
@@ -22,7 +20,8 @@ from mlforecast.core import (
     TimeSeries,
 )
 from mlforecast.data_validation import _validate_no_null_times
-from mlforecast.utils import _resolve_num_threads
+from mlforecast.target_transforms import _BaseGroupedArrayTargetTransform
+from mlforecast._warnings import _warn
 
 
 def _mape(y_true, y_pred, ids, _dates, weight_series=None):
@@ -37,9 +36,7 @@ def _mape(y_true, y_pred, ids, _dates, weight_series=None):
 
     weight_sum = w_by_id.sum()
     if weight_sum <= 0:
-        warnings.warn(
-            "Total weight is zero, cannot compute weighted MAPE.", UserWarning
-        )
+        _warn("Total weight is zero, cannot compute weighted MAPE.")
         return float("nan")
 
     return (mape_by_id * w_by_id).sum() / weight_sum
@@ -56,10 +53,7 @@ def _rmse(y_true, y_pred, ids, _dates, weight_series=None):
     weight_sum = w_by_id.sum()
 
     if weight_sum <= 0:
-        warnings.warn(
-            "Warning: Total weight is zero, cannot compute weighted RMSE.",
-            UserWarning,
-        )
+        _warn("Warning: Total weight is zero, cannot compute weighted RMSE.")
         return float("nan")
 
     weighted_mse = (mse_by_id * w_by_id).sum() / weight_sum
@@ -69,41 +63,34 @@ def _rmse(y_true, y_pred, ids, _dates, weight_series=None):
 _metric2fn = {"mape": _mape, "rmse": _rmse}
 
 
+def _set_num_threads(ts: TimeSeries, num_threads: int) -> None:
+    ts.num_threads = num_threads
+    for tfm in ts.target_transforms or []:
+        if isinstance(tfm, _BaseGroupedArrayTargetTransform):
+            tfm.set_num_threads(num_threads)
+
+
 def _update(bst, n):
     for _ in range(n):
         bst.update()
 
 
-def _predict(
-    ts, bst, valid, h, before_predict_callback, after_predict_callback, weight_col
-):
-    static = ts.static_features_.columns.drop(ts.id_col).tolist()
-    dynamic = valid.columns.drop(
-        static + [ts.id_col, ts.time_col, ts.target_col, weight_col], errors="ignore"
-    )  # drops weight_col if present amongst other cols
-    if not dynamic.empty:
-        X_df = valid.drop(
-            columns=static + [ts.target_col, weight_col], errors="ignore"
-        )  # drops weight_col if present amongst other cols)
-    else:
-        X_df = None
+def _predict(ts, bst, valid, h, before_predict_callback, after_predict_callback):
     preds = ts.predict(
         {"Booster": bst},
         horizon=h,
         before_predict_callback=before_predict_callback,
         after_predict_callback=after_predict_callback,
-        X_df=X_df,
+        X_df=ts._future_inputs(valid),
     )
     return valid.merge(preds, on=[ts.id_col, ts.time_col], how="left")
 
 
 def _update_and_predict(
-    ts, bst, valid, n, h, before_predict_callback, after_predict_callback, weight_col
+    ts, bst, valid, n, h, before_predict_callback, after_predict_callback
 ):
     _update(bst, n)
-    return _predict(
-        ts, bst, valid, h, before_predict_callback, after_predict_callback, weight_col
-    )
+    return _predict(ts, bst, valid, h, before_predict_callback, after_predict_callback)
 
 
 CVResult = Tuple[int, float]
@@ -159,7 +146,7 @@ class LightGBMCV:
         lags: Optional[Lags] = None,
         lag_transforms: Optional[LagTransforms] = None,
         date_features: Optional[Iterable[DateFeature]] = None,
-        num_threads: int = 1,
+        num_threads: int = -1,
         target_transforms: Optional[List[TargetTransform]] = None,
     ):
         """Create LightGBM CV object.
@@ -170,26 +157,22 @@ class LightGBMCV:
             lag_transforms (dict of int to list of functions, optional): Mapping of target lags to their transformations. Defaults to None.
             date_features (list of str, callable or CalendarFeature, optional): Features computed from the dates. Can be calendar features from `mlforecast.date_features` (listed by `mlforecast.date_features.available()`), date attributes of the dataframe backend or functions that will take the dates as input.
                 Defaults to None.
-            num_threads (int): Number of threads to use when computing the features. Use -1 to use all available CPU cores. Defaults to 1.
+            num_threads (int): Total number of threads to use. Use -1 to use all available CPU cores. Defaults to -1.
+                The windows are preprocessed one at a time with all `num_threads`. Then up to `num_threads` windows are trained and predicted
+                in parallel, and each window updates its features and trains its LightGBM booster with `num_threads // parallel_windows` threads
+                (at least 1), e.g. 8 threads and 2 windows give 4 threads per window.
             target_transforms (list of transformers, optional): Transformations that will be applied to the target before computing the features and restored after the forecasting step.
                 Defaults to None.
         """
-        num_threads = _resolve_num_threads(num_threads)
-        self.num_threads = num_threads
-        cpu_count = os.cpu_count()
-        if cpu_count is None:
-            num_cpus = 1
-        else:
-            num_cpus = cpu_count
-        self.bst_threads = max(num_cpus // num_threads, 1)
         self.ts = TimeSeries(
             freq=freq,
             lags=lags,
             lag_transforms=lag_transforms,
             date_features=date_features,
-            num_threads=self.bst_threads,
+            num_threads=num_threads,
             target_transforms=target_transforms,
         )
+        self.num_threads = self.ts.num_threads
 
     def __repr__(self):
         return (
@@ -197,8 +180,7 @@ class LightGBMCV:
             f"freq={self.ts.freq}, "
             f"lag_features={list(self.ts.transforms.keys())}, "
             f"date_features={self.ts.date_features}, "
-            f"num_threads={self.num_threads}, "
-            f"bst_threads={self.bst_threads})"
+            f"num_threads={self.num_threads})"
         )
 
     def setup(
@@ -219,6 +201,8 @@ class LightGBMCV:
         input_size: Optional[int] = None,
         weight_col: Optional[str] = None,
         categorical_feature: Optional[List[str]] = None,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ):
         """Initialize internal data structures to iteratively train the boosters. Use this before calling partial_fit.
 
@@ -232,10 +216,10 @@ class LightGBMCV:
             step_size (int, optional): Step size between each cross validation window. If None it will be equal to `h`.
                 Defaults to None.
             params (dict, optional): Parameters to be passed to the LightGBM Boosters. Defaults to None.
-            static_features (list of str, optional): Names of the features that are static and will be repeated when forecasting.
-                Defaults to None.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
+                Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
-            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/groupby/partition_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
+            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
                 Defaults to None.
             weights (sequence of float, optional): Weights to multiply the metric of each window. If None, all windows have the same weight.
                 Defaults to None.
@@ -245,6 +229,7 @@ class LightGBMCV:
             weight_col (str, optional):Column containing sample weights. Higher weights increase the influence of those samples during fitting and evaluation.
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
 
         Returns:
             (LightGBMCV): CV object with internal data structures for partial_fit.
@@ -274,7 +259,7 @@ class LightGBMCV:
         self.params = {} if params is None else dict(params)
         ignored = sorted(_CATEGORICAL_FEATURE_ALIASES.intersection(self.params))
         if ignored:
-            warnings.warn(
+            _warn(
                 f"{ignored} in `params` is ignored, use the `categorical_feature` argument instead."
             )
             for k in ignored:
@@ -285,6 +270,8 @@ class LightGBMCV:
         ):
             raise TypeError("`categorical_feature` must be a list of feature names.")
         self.categorical_feature = categorical_feature
+        self.window_threads = min(self.num_threads, n_windows)
+        self.bst_threads = max(self.num_threads // self.window_threads, 1)
         splits = backtest_splits(
             df,
             n_windows=n_windows,
@@ -307,8 +294,10 @@ class LightGBMCV:
                 dropna=dropna,
                 keep_last_n=keep_last_n,
                 weight_col=weight_col,
+                non_feature_cols=non_feature_cols,
             )
             assert isinstance(prep, pd.DataFrame)
+            _set_num_threads(ts, self.bst_threads)
 
             if weight_col is not None:
                 current_weights = prep[weight_col].values
@@ -345,7 +334,6 @@ class LightGBMCV:
                 h=self.h,
                 before_predict_callback=before_predict_callback,
                 after_predict_callback=after_predict_callback,
-                weight_col=weight_col,
             )
             if weight_col is not None:
                 metric_values[j] = self.metric_fn(
@@ -371,19 +359,18 @@ class LightGBMCV:
         after_predict_callback: Optional[Callable] = None,
         weight_col: Optional[str] = None,
     ):
-        with ThreadPoolExecutor(self.num_threads) as executor:
+        with ThreadPoolExecutor(self.window_threads) as executor:
             futures = []
             for ts, bst, valid in self.items:
-                _update(bst, num_iterations)
                 future = executor.submit(
-                    _predict,
+                    _update_and_predict,
                     ts=ts,
                     bst=bst,
                     valid=valid,
+                    n=num_iterations,
                     h=self.h,
                     before_predict_callback=before_predict_callback,
                     after_predict_callback=after_predict_callback,
-                    weight_col=weight_col,
                 )
                 futures.append(future)
             cv_preds = [f.result() for f in futures]
@@ -394,7 +381,7 @@ class LightGBMCV:
                     preds["Booster"],
                     preds[self.id_col],
                     preds[self.time_col],
-                    weight_series=preds[weight_col].values,
+                    weight_series=preds[weight_col],
                 )
                 for preds in cv_preds
             ]
@@ -431,7 +418,7 @@ class LightGBMCV:
             (float): Weighted metric after training for num_iterations.
         """
         metric_values = np.empty(len(self.items))
-        if self.num_threads == 1:
+        if self.window_threads == 1:
             self._single_threaded_partial_fit(
                 metric_values,
                 num_iterations,
@@ -489,6 +476,8 @@ class LightGBMCV:
         input_size: Optional[int] = None,
         weight_col: Optional[str] = None,
         categorical_feature: Optional[List[str]] = None,
+        *,
+        non_feature_cols: Optional[List[str]] = None,
     ) -> List[CVResult]:
         """Train boosters simultaneously and assess their performance on the complete forecasting window.
 
@@ -503,10 +492,10 @@ class LightGBMCV:
                 Defaults to None.
             num_iterations (int): Maximum number of boosting iterations to run. Defaults to 100.
             params (dict, optional): Parameters to be passed to the LightGBM Boosters. Defaults to None.
-            static_features (list of str, optional): Names of the features that are static and will be repeated when forecasting.
-                Defaults to None.
+            static_features (list of str, optional): Names of the columns that are constant for each serie, whether or not they are features. Their values are repeated when forecasting. Other columns are dynamic and must be provided in `X_df` when predicting.
+                Defaults to None (no static features).
             dropna (bool): Drop rows with missing values produced by the transformations. Defaults to True.
-            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/groupby/partition_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
+            keep_last_n (int, optional): Keep only these many records from each serie for the forecasting step. Can save time and memory if your features allow it. Pooled lag transforms (global_/bucket_by) with a window wider than this keep that wider window instead, since their shared aggregates have no per-series buffer to trim below it.
                 Defaults to None.
             eval_every (int): Number of boosting iterations to train before evaluating on the whole forecast window. Defaults to 10.
             weights (sequence of float, optional): Weights to multiply the metric of each window. If None, all windows have the same weight.
@@ -527,6 +516,7 @@ class LightGBMCV:
             weight_col (str, optional): Column containing sample weights. Higher weights increase the influence of those samples during fitting and evaluation.
             categorical_feature (list of str, optional): Names of the features that LightGBM should treat as categorical, e.g. date features like 'hour'.
                 It replaces the detection of pandas categorical columns, so include any categorical static features in it. Defaults to None.
+            non_feature_cols (list of str, optional): Columns of the data that aren't passed to the models, e.g. `bucket_by` columns that should only define the buckets of pooled lag transforms. `bucket_by` columns that change over time are still required in `X_df` and in `update`. Defaults to None (every column is a feature).
 
         Returns:
             (list of tuple): List of (boosting rounds, metric value) tuples.
@@ -548,6 +538,7 @@ class LightGBMCV:
             metric=metric,
             weight_col=weight_col,
             categorical_feature=categorical_feature,
+            non_feature_cols=non_feature_cols,
         )
         hist = []
         for i in range(0, num_iterations, eval_every):
@@ -572,7 +563,7 @@ class LightGBMCV:
 
         self.cv_models_ = {f"Booster{i}": item[1] for i, item in enumerate(self.items)}
         if compute_cv_preds:
-            with ThreadPoolExecutor(self.num_threads) as executor:
+            with ThreadPoolExecutor(self.window_threads) as executor:
                 futures = []
                 for ts, bst, valid in self.items:
                     future = executor.submit(
@@ -583,14 +574,20 @@ class LightGBMCV:
                         h=self.h,
                         before_predict_callback=before_predict_callback,
                         after_predict_callback=after_predict_callback,
-                        weight_col=weight_col,
                     )
                     futures.append(future)
                 self.cv_preds_ = pd.concat(
                     [f.result().assign(window=i) for i, f in enumerate(futures)]
                 )
         self.ts._fit(
-            df, id_col, time_col, target_col, static_features, keep_last_n, weight_col
+            df,
+            id_col=id_col,
+            time_col=time_col,
+            target_col=target_col,
+            static_features=static_features,
+            keep_last_n=keep_last_n,
+            weight_col=weight_col,
+            non_feature_cols=non_feature_cols,
         )
         return hist
 
@@ -617,10 +614,19 @@ class LightGBMCV:
         Returns:
             (pd.DataFrame): Predictions for each serie and timestep, with one column per window.
         """
-        return self.ts.predict(
-            self.cv_models_,
-            horizon=h,
-            before_predict_callback=before_predict_callback,
-            after_predict_callback=after_predict_callback,
-            X_df=X_df,
-        )
+        # the boosters run one after another here, so each can use the full budget
+        self._bind_predict_threads(self.num_threads)
+        try:
+            return self.ts.predict(
+                self.cv_models_,
+                horizon=h,
+                before_predict_callback=before_predict_callback,
+                after_predict_callback=after_predict_callback,
+                X_df=X_df,
+            )
+        finally:
+            self._bind_predict_threads(self.bst_threads)
+
+    def _bind_predict_threads(self, num_threads: int) -> None:
+        for bst in self.cv_models_.values():
+            bst.predict = partial(bst.predict.func, num_threads=num_threads)
