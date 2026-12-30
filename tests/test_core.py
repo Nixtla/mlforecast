@@ -2856,12 +2856,16 @@ def test_update_failing_after_target_transforms_mutates_nothing(monkeypatch, new
         )
         return ts
 
-    def fail(*_):
-        raise RuntimeError("update failed")
+    append = PooledState.append
+
+    def fail(state, *args, **kwargs):
+        append(state, *args, **kwargs)
+        if state.key_cols:
+            raise RuntimeError("update failed")
 
     ts = fitted_ts()
     with monkeypatch.context() as m:
-        m.setattr(PooledState, "set_series_bucket_id", fail)
+        m.setattr(PooledState, "append", fail)
         with pytest.raises(RuntimeError, match="update failed"):
             ts.update(new)
     expected = fitted_ts()

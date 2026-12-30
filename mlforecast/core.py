@@ -614,18 +614,30 @@ class TimeSeries:
         for key, state in states.items():
             leaves = leaves_by_key.get(key, ())
             accumulators = [leaf for leaf in leaves if leaf._pooled_kernel.primes_state]
-            keys = [
-                k.reshape(n_series, n_new)
-                for k in self._key_values(key, df, reps=np.full(n_series, n_new))
-            ]
-            bids = np.zeros(n_series, dtype=np.int64)
+            # Resolve the whole block before appending: a later timestamp can
+            # introduce a key that renumbers earlier buckets.
+            step_ids = None
+            if any(c not in self.static_features_.columns for c in key):
+                keys = self._key_values(key, df, reps=n_new)
+                step_ids = _assign_buckets(state, leaves, keys).reshape(n_series, n_new)
+            elif state.series_bucket_id.size != n_series:
+                # Static and global assignments only change when series arrive.
+                bids = (
+                    _assign_buckets(state, leaves, self._key_values(key, None))
+                    if key
+                    else np.zeros(n_series, dtype=np.int64)
+                )
+                state.set_series_bucket_id(bids)
             for j in range(n_new):
-                if keys:
-                    bids = _assign_buckets(state, leaves, [k[:, j] for k in keys])
                 for leaf in accumulators:
                     state.update(leaf._pooled_kernel, leaf._pooled_inner)
-                state.append(per_step[:, j], bucket_ids=bids)
-            state.set_series_bucket_id(bids)
+                state.append(
+                    per_step[:, j],
+                    bucket_ids=None if step_ids is None else step_ids[:, j],
+                )
+            if step_ids is not None:
+                # Don't retain the full update block through a column view.
+                state.set_series_bucket_id(step_ids[:, -1].copy())
 
     def _stateful_cores(self) -> List[Any]:
         """Inner coreforecast transforms that carry a per-group accumulator."""
