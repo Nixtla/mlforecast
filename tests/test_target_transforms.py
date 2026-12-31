@@ -515,3 +515,109 @@ def test_autoseasonality_and_differences_validation():
     with pytest.raises(ValueError) as exc_info:
         sc_exact.fit_transform(ga_one_short)
     assert "requires at least 5 observations" in str(exc_info.value)
+
+
+def _dropna_ga(transformed: GroupedArray) -> tuple[GroupedArray, np.ndarray]:
+    keep_mask = ~np.isnan(transformed.data)
+    sizes = [
+        keep_mask[start:end].sum()
+        for start, end in zip(transformed.indptr[:-1], transformed.indptr[1:])
+    ]
+    return GroupedArray(
+        transformed.data[keep_mask], np.append(0, np.cumsum(sizes))
+    ), keep_mask
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_autodifferences_stack_restores_fitted_with_heterogeneous_diffs(order):
+    """Stacking AutoDifferences with store_fitted=True must preserve fitted state across partitions."""
+    rng = np.random.default_rng(0)
+    y_stat = rng.normal(size=30)
+    y_quad = np.arange(30, dtype=float) ** 2
+    y_lin = np.arange(25, dtype=float) * 3.0 + 50.0
+
+    partitions = [
+        GroupedArray(y_stat, np.array([0, 30])),
+        GroupedArray(np.hstack([y_lin, y_quad]), np.array([0, 25, 55])),
+    ]
+    ordered_parts = [partitions[i] for i in order]
+
+    scalers = []
+    transformed_parts = []
+    for ga in ordered_parts:
+        sc = AutoDifferences(2)
+        sc.store_fitted = True
+        transformed_parts.append(sc.fit_transform(ga))
+        scalers.append(sc)
+
+    stacked = AutoDifferences.stack(scalers)
+    combined_orig = np.hstack([ga.data for ga in ordered_parts])
+    combined_sizes = np.hstack([np.diff(ga.indptr) for ga in ordered_parts])
+    combined_trans = GroupedArray(
+        np.hstack([t.data for t in transformed_parts]),
+        np.append(0, combined_sizes.cumsum()),
+    )
+
+    trans_dropna, keep_mask = _dropna_ga(combined_trans)
+    restored = stacked.inverse_transform_fitted(trans_dropna)
+    np.testing.assert_allclose(restored.data, combined_orig[keep_mask])
+
+
+def test_autodifferences_take_restores_fitted_when_subset_needs_fewer_diffs():
+    """Taking a subset with smaller diffs must trim fitted_ steps to stay aligned with _diffs_per_step."""
+    rng = np.random.default_rng(0)
+    y_stat = rng.normal(size=30)
+    y_lin = np.arange(30, dtype=float) * 5.0 + 100.0
+    y_quad = np.arange(30, dtype=float) ** 2
+    ga = GroupedArray(np.hstack([y_stat, y_lin, y_quad]), np.array([0, 30, 60, 90]))
+
+    sc = AutoDifferences(2)
+    sc.store_fitted = True
+    transformed = sc.fit_transform(ga)
+    assert list(sc.scaler_.diffs_) == [0.0, 1.0, 2.0]
+
+    for idx in ([0], [1], [0, 1], [2]):
+        sub_sc = sc.take(np.array(idx))
+        sub_orig = ga.take(np.array(idx))
+        sub_trans = transformed.take(np.array(idx))
+        sub_dropna, keep_mask = _dropna_ga(sub_trans)
+        restored = sub_sc.inverse_transform_fitted(sub_dropna)
+        np.testing.assert_allclose(restored.data, sub_orig.data[keep_mask])
+
+
+def test_autoseasonal_and_seasonality_stack_and_take_restores_fitted():
+    """AutoSeasonalDifferences and AutoSeasonalityAndDifferences preserve fitted state across stack and take."""
+    rng = np.random.default_rng(1)
+    y_flat = rng.normal(size=35)
+    t = np.arange(35, dtype=float)
+    y_seasonal = 10.0 * np.sin(2 * np.pi * t / 7.0) + 0.5 * t
+
+    for factory in (
+        lambda: AutoSeasonalDifferences(season_length=7, max_diffs=2),
+        lambda: AutoSeasonalityAndDifferences(max_season_length=7, max_diffs=2),
+    ):
+        ga1 = GroupedArray(y_flat, np.array([0, 35]))
+        ga2 = GroupedArray(y_seasonal, np.array([0, 35]))
+        sc1 = factory()
+        sc2 = factory()
+        sc1.store_fitted = True
+        sc2.store_fitted = True
+        t1 = sc1.fit_transform(ga1)
+        t2 = sc2.fit_transform(ga2)
+
+        stacked = sc1.stack([sc1, sc2])
+        assert type(stacked) is type(sc1)
+        combined_orig = np.hstack([ga1.data, ga2.data])
+        combined_trans = GroupedArray(
+            np.hstack([t1.data, t2.data]), np.array([0, 35, 70])
+        )
+        trans_dropna, keep_mask = _dropna_ga(combined_trans)
+        restored = stacked.inverse_transform_fitted(trans_dropna)
+        np.testing.assert_allclose(restored.data, combined_orig[keep_mask])
+
+        sub_sc = stacked.take(np.array([0]))
+        sub_dropna, sub_mask = _dropna_ga(t1)
+        np.testing.assert_allclose(
+            sub_sc.inverse_transform_fitted(sub_dropna).data,
+            ga1.data[sub_mask],
+        )

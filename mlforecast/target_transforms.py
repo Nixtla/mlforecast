@@ -333,6 +333,9 @@ class AutoDifferences(_BaseGroupedArrayTargetTransform):
             out.fitted_ = []
             out.fitted_indptr_ = None
         else:
+            sizes = np.diff(self.fitted_indptr_)[idxs]
+            out.fitted_indptr_ = np.append(0, sizes.cumsum())
+            n_steps = len(out._diffs_per_step(out.fitted_indptr_.dtype))
             out.fitted_ = [
                 np.hstack(
                     [
@@ -340,10 +343,37 @@ class AutoDifferences(_BaseGroupedArrayTargetTransform):
                         for i in idxs
                     ]
                 )
-                for data in self.fitted_
+                for data in self.fitted_[:n_steps]
             ]
-            sizes = np.diff(self.fitted_indptr_)[idxs]
+        return out
+
+    @staticmethod
+    def stack(scalers: Sequence["AutoDifferences"]) -> "AutoDifferences":  # type: ignore[override]
+        first_scaler = scalers[0]
+        out = first_scaler.clone()
+        out.scaler_ = first_scaler.scaler_.stack([sc.scaler_ for sc in scalers])
+        indptrs = [sc.fitted_indptr_ for sc in scalers]
+        if any(indptr is None for indptr in indptrs):
+            out.fitted_ = []
+            out.fitted_indptr_ = None
+        else:
+            valid_indptrs = [indptr for indptr in indptrs if indptr is not None]
+            sizes = np.hstack([np.diff(indptr) for indptr in valid_indptrs])
             out.fitted_indptr_ = np.append(0, sizes.cumsum())
+            n_steps = len(out._diffs_per_step(out.fitted_indptr_.dtype))
+            fitted_dtypes = [sc.fitted_[0].dtype for sc in scalers if sc.fitted_]
+            dtype = np.result_type(*fitted_dtypes) if fitted_dtypes else np.float64
+            out.fitted_ = [
+                np.hstack(
+                    [
+                        sc.fitted_[i]
+                        if i < len(sc.fitted_)
+                        else np.zeros(int(indptr[-1]), dtype=dtype)
+                        for sc, indptr in zip(scalers, valid_indptrs)
+                    ]
+                )
+                for i in range(n_steps)
+            ]
         return out
 
 
