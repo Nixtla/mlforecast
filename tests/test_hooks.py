@@ -269,12 +269,14 @@ def test_predict_interval_warnings_point_to_the_caller(series, with_hooks):
     fcst.fit(series)
     with pytest.warns(UserWarning, match="rerun the `fit`") as caught:
         fcst.predict(2, level=[80])
-    assert caught[0].filename == __file__
+    (warning,) = [w for w in caught if "rerun the `fit`" in str(w.message)]
+    assert warning.filename == __file__
 
     fcst.fit(series, prediction_intervals=PredictionIntervals(h=1))
     with pytest.warns(UserWarning, match="1-step ahead") as caught:
         fcst.predict(2, level=[80])
-    assert caught[0].filename == __file__
+    (warning,) = [w for w in caught if "1-step ahead" in str(w.message)]
+    assert warning.filename == __file__
 
 
 def test_stages_receive_bound_arguments(series):

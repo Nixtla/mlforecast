@@ -230,7 +230,7 @@ def sqlite_oracle(
         conn.close()
     sql_df = pd.DataFrame(rows, columns=["unique_id", "ds", "result"])
     merged = df[["unique_id", "ds"]].merge(sql_df, on=["unique_id", "ds"], how="left")
-    result = merged["result"].to_numpy(dtype=float)
+    result = merged["result"].to_numpy(dtype=float, copy=True)
     result[pd.isna(merged["result"])] = np.nan
     return result
 
