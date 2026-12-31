@@ -795,15 +795,16 @@ class MLForecast:
             MLForecast: Forecast object with trained models.
         """
         models_fit_kwargs = self._check_models_fit_kwargs(models_fit_kwargs)
-        self.models_: Dict[str, Union[BaseEstimator, Dict[int, BaseEstimator]]] = {
-            name: self._fit_model(name, model, X, y, models_fit_kwargs.get(name))
-            for name, model in self.models.items()
-        }
+        # reset first, so a failed refit doesn't leave the previous models
+        self.models_: Dict[str, Union[BaseEstimator, Dict[int, BaseEstimator]]] = {}
+        for name, model in self.models.items():
+            self.models_[name] = self._fit_model(
+                name, model, X, y, models_fit_kwargs.get(name)
+            )
         self._train_ends_ = _train_ends(self.ts)
         self._transfer_ = None
         return self
 
-    @_stage("fit_models")
     def _fit_direct_models(
         self,
         prep: DFType,
@@ -1269,7 +1270,13 @@ class MLForecast:
             validate_data=validate_data,
         )
         if horizons is not None:
-            self._fit_direct_models(prep, df, models_fit_kwargs, fitted)
+            # same arguments as `fit_models`; each `fit_model` carries its own X and y
+            with _span(
+                self, "fit_models", X=None, y=None, models_fit_kwargs=models_fit_kwargs
+            ) as span:
+                span.result = self._fit_direct_models(
+                    prep, df, models_fit_kwargs, fitted
+                )
         else:
             if isinstance(prep, tuple):
                 X, y = prep
@@ -1952,7 +1959,13 @@ class MLForecast:
                     result = ufp.take_rows(result, sort_idxs)
                 # direct models only predict the trained horizons up to h
                 n_steps = h if horizons is None else sum(x <= h for x in horizons)
-                expected_rows = valid.shape[0] * n_steps // h
+                if n_steps == h:
+                    expected_rows = valid.shape[0]
+                else:
+                    n_series = nw.from_native(
+                        valid[id_col], series_only=True
+                    ).n_unique()
+                    expected_rows = n_series * n_steps
                 if result.shape[0] < expected_rows:
                     raise ValueError(
                         "Cross validation result produced less results than expected. "

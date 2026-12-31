@@ -1,6 +1,7 @@
 import pickle
 import tempfile
 import warnings
+from functools import partial
 from itertools import product
 from pathlib import Path
 
@@ -1737,6 +1738,83 @@ def test_horizons_prediction_partial():
     # Should only have predictions for h=7
     n_series = df["unique_id"].nunique()
     assert preds.shape[0] == n_series * 1
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_cross_validation_sparse_horizons_missing_period(engine):
+    df = generate_daily_series(2, min_length=40, max_length=40, engine=engine)
+    # step 2 of the first series' window
+    df = ufp.filter_with_mask(df, np.arange(80) != 37)
+    fcst = MLForecast(
+        models=[LinearRegression()], freq="D" if engine == "pandas" else "1d", lags=[1]
+    )
+    cv = partial(fcst.cross_validation, df, n_windows=1, h=4, validate_data=False)
+    with pytest.raises(ValueError, match="less results than expected"):
+        cv(horizons=[2, 4])
+    # the missing step isn't predicted
+    assert cv(horizons=[1, 4]).shape[0] == 4
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_direct_dates_match_future_dataframe_at_month_end(engine):
+    ends = ["2020-01-30", "2020-01-31"]
+    df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(["a", "b"], 12),
+            "ds": [ds for end in ends for ds in pd.date_range(end=end, periods=12)],
+            "y": np.arange(24.0),
+        }
+    )
+    freq = pd.DateOffset(months=1)
+    if engine == "polars":
+        df, freq = pl.from_pandas(df), "1mo"
+    fcst = MLForecast(models=[LinearRegression()], freq=freq, lags=[1])
+    fcst.fit(df, horizons=[2, 3], validate_data=False)
+    future = fcst.make_future_dataframe(3)["ds"].to_list()
+    assert fcst.predict(3)["ds"].to_list() == future[1:3] + future[4:]
+
+
+@pytest.mark.parametrize("horizons", [None, 2])
+def test_failed_refit_drops_previous_models(horizons):
+    df = generate_daily_series(2, min_length=20, max_length=20)
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    fcst.fit(df, horizons=horizons)
+    kwargs = {"LinearRegression": {"unknown": 1}}
+    with pytest.raises(TypeError, match="unknown"):
+        fcst.fit(df, horizons=horizons, models_fit_kwargs=kwargs)
+    assert not fcst.models_.get("LinearRegression")
+
+
+def test_direct_models_keep_exog_dtypes():
+    df = generate_daily_series(2, min_length=20, max_length=20)
+    df["cat"] = pd.Categorical(np.resize(["a", "b", "c"], df.shape[0]))
+    df["int"] = pd.array(np.arange(df.shape[0]), dtype="Int64")
+    seen = []
+
+    class Recorder(lgb.LGBMRegressor):
+        def fit(self, X, y):
+            seen.append(X[["cat", "int"]])
+            return super().fit(X, y)
+
+    fcst = MLForecast(
+        models=[Recorder(n_estimators=1, verbosity=-1)], freq="D", lags=[1]
+    )
+    fcst.fit(df, horizons=2, static_features=[])
+    for h, X in enumerate(seen, start=1):
+        # lag1 drops the first row and the features are read h - 1 steps later
+        expected = df.groupby("unique_id", observed=True).tail(-h)[["cat", "int"]]
+        pd.testing.assert_frame_equal(
+            X.reset_index(drop=True), expected.reset_index(drop=True)
+        )
+
+
+def test_horizon_target_names_cant_overwrite_columns():
+    df = generate_daily_series(2, min_length=20, max_length=20)
+    df["y1"] = 1.0
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    with pytest.raises(ValueError, match=r"\['y1'\] have the same names"):
+        fcst.fit(df, horizons=2, static_features=[])
+    fcst.fit(df, horizons=[2], static_features=[])
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])

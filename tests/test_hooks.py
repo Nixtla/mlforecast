@@ -337,6 +337,18 @@ def test_direct_models_emit_one_fit_model_per_horizon(series):
     ]
 
 
+def test_fit_models_carries_the_same_arguments_for_direct_models(series):
+    recorder = Recorder()
+    fcst = MLForecast(models=LinearRegression(), freq="D", lags=[1], hooks=[recorder])
+    kwargs = {"LinearRegression": {}}
+    fcst.fit(series, models_fit_kwargs=kwargs)
+    fcst.fit(series, models_fit_kwargs=kwargs, horizons=2)
+    recursive, direct = [
+        kw for h, s, kw in recorder.events if h == "start" and s == "fit_models"
+    ]
+    assert direct == {**dict.fromkeys(recursive), "models_fit_kwargs": kwargs}
+
+
 @pytest.mark.parametrize("horizons", [None, [1, 3]])
 def test_profiler_records_the_horizon_of_each_fit_model(series, horizons):
     profiler = Profiler()

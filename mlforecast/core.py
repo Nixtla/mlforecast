@@ -2,8 +2,8 @@ __all__ = ["TimeSeries"]
 
 
 import copy
-import numbers
 import inspect
+import numbers
 import reprlib
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
@@ -1399,6 +1399,12 @@ class TimeSeries:
             out_cols = [c for c in df.columns if c != self.target_col]
             df = df[out_cols]
             target_names = [f"{self.target_col}{h}" for h in horizons]
+            repeated = [c for c in target_names if c in out_cols]
+            if repeated:
+                raise ValueError(
+                    f"The columns {repeated} have the same names as the targets of the "
+                    "configured horizons. Please rename them."
+                )
             df = ufp.assign_columns(df, target_names, target)
         else:
             df = ufp.copy_if_pandas(df, deep=False)
@@ -1484,7 +1490,8 @@ class TimeSeries:
             # shallow: selecting the columns already copied them
             X_h = prep[cols].copy(deep=False)
             for c in exog:
-                X_h[c] = aligned[c].to_numpy()
+                # not to_numpy, which loses the categorical and nullable dtypes
+                X_h[c] = aligned[c].array
         return X_h
 
     def fit_transform(
@@ -2009,8 +2016,11 @@ class TimeSeries:
 
         self._predict_setup()
         uids = self._get_future_ids(len(steps))
+        # offset from the first future date like make_future_dataframe does, since
+        # for month ends it isn't the same as offsetting the last date by h
+        starts = ufp.offset_times(self.curr_dates, self.freq, 1)
         dates = _series_major(
-            [ufp.offset_times(self.curr_dates, self.freq, h) for h in steps]
+            [ufp.offset_times(starts, self.freq, h - 1) for h in steps]
         )
         if isinstance(self.curr_dates, pl_Series):
             result = pl_DataFrame({self.id_col: uids, self.time_col: dates})
