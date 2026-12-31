@@ -1845,6 +1845,60 @@ def test_partition_update_batch_multiple_ids_new_buckets(engine):
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_pooled_update_assigns_buckets_once_per_block(engine):
+    """Static assignments survive; late arrivals can renumber dynamic buckets."""
+    from unittest.mock import patch
+
+    ts = TimeSeries(
+        freq=1,
+        lag_transforms={
+            1: [
+                RollingMean(2, bucket_by=["brand"]),
+                ExpandingMean(bucket_by=["brand", "promo"]),
+            ]
+        },
+    )
+    df = _make_df(
+        engine,
+        {
+            "unique_id": ["a", "a", "b", "b"],
+            "ds": [1, 2, 1, 2],
+            "y": [1.0, 2.0, 10.0, 20.0],
+            "brand": [1, 1, 1, 1],
+            "promo": [2, 2, 2, 2],
+        },
+    )
+    ts.fit_transform(
+        df, "unique_id", "ds", "y", static_features=["brand"], dropna=False
+    )
+    sequential = copy.deepcopy(ts)
+    rows = {
+        "unique_id": ["a", "a", "b", "b"],
+        "ds": [3, 4, 3, 4],
+        "y": [3.0, 4.0, 30.0, 40.0],
+        "promo": [2, 0, 1, 2],
+    }
+    for step in range(2):
+        sequential.update(_make_df(engine, {k: v[step::2] for k, v in rows.items()}))
+
+    dynamic = ts._pooled_states[("brand", "promo")]
+    static_ids = ts._pooled_states[("brand",)].series_bucket_id
+    with patch.object(dynamic, "grow_buckets", wraps=dynamic.grow_buckets) as grow:
+        ts.update(_make_df(engine, rows))
+        grow.assert_called_once()
+    assert ts._pooled_states[("brand",)].series_bucket_id is static_ids
+    for key, state in ts._pooled_states.items():
+        ref = sequential._pooled_states[key]
+        np.testing.assert_array_equal(state.bucket_uniques, ref.bucket_uniques)
+        np.testing.assert_array_equal(state.series_bucket_id, ref.series_bucket_id)
+        for name, values in state.base.items():
+            np.testing.assert_allclose(values, ref.base[name])
+    ts._predict_setup()
+    sequential._predict_setup()
+    assert ts._update_features().equals(sequential._update_features())
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
 def test_partition_update_sparse_then_dense(engine):
     """Fit on sparse partition transitions, then apply dense per-step updates;
     the resulting state must match a from-scratch fit on the combined data.
