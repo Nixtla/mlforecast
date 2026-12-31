@@ -136,7 +136,7 @@ def test_preprocess_many_series(
         short_history_fcst.preprocess,
         many_series,
         static_features=statics,
-        max_horizon=max_horizon,
+        horizons=max_horizon,
     )
 
 

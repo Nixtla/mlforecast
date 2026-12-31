@@ -90,7 +90,7 @@ def _phases(name, df):
     from mlforecast.utils import PredictionIntervals
 
     fcst = _forecaster(name)
-    extra = {"max_horizon": H} if name.endswith("direct") else {}
+    extra = {"horizons": list(range(1, H + 1))} if name.endswith("direct") else {}
 
     def predict():
         for _ in range(PREDICT_CALLS):

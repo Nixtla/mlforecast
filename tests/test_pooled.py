@@ -3484,7 +3484,7 @@ def test_slow_path_quantile_with_bucket_by(engine, mode):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for step, t_query in enumerate([10, 11]):
-            new_x = ts._get_features_for_next_step(X_df)
+            new_x = ts._get_features_for_next_step(X_df, step)
             vals = np.asarray(new_x[col], dtype=float)
             expected = np.array(
                 [

@@ -62,9 +62,9 @@ def test_grouped_array_iter():
     np.testing.assert_allclose(subset[0].data, ga2[0].data)
     np.testing.assert_allclose(subset[1].data, ga2[2].data)
 
-    # The groups are [0, 1], [2, ..., 9]. expand_target(2) should take rolling pairs of them and fill with nans when there aren't enough
+    # The groups are [0, 1], [2, ..., 9]. expand_target([1, 2]) should take rolling pairs of them and fill with nans when there aren't enough
     np.testing.assert_equal(
-        ga.expand_target(2),
+        ga.expand_target([1, 2]),
         np.array(
             [
                 [0, 1],
@@ -117,13 +117,14 @@ def _ref_take_from_groups(ga, idx):
     return GroupedArray(np.hstack(items), np.append(0, sizes.cumsum()))
 
 
-def _ref_expand_target(ga, max_horizon):
-    out = np.full_like(ga.data, np.nan, shape=(ga.data.size, max_horizon), order="F")
-    for j in range(max_horizon):
+def _ref_expand_target(ga, horizons):
+    out = np.full_like(ga.data, np.nan, shape=(ga.data.size, len(horizons)), order="F")
+    for j, h in enumerate(horizons):
+        shift = h - 1
         for i in range(ga.n_groups):
-            if ga.indptr[i + 1] - ga.indptr[i] > j:
-                out[ga.indptr[i] : ga.indptr[i + 1] - j, j] = ga.data[
-                    ga.indptr[i] + j : ga.indptr[i + 1]
+            if ga.indptr[i + 1] - ga.indptr[i] > shift:
+                out[ga.indptr[i] : ga.indptr[i + 1] - shift, j] = ga.data[
+                    ga.indptr[i] + shift : ga.indptr[i + 1]
                 ]
     return out
 
@@ -228,13 +229,19 @@ def test_take_from_groups_rejects_stepped_slices():
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("min_size", [1, 0])
 @pytest.mark.parametrize(
-    "n_groups,max_size,max_horizon",
-    [(200, 60, 1), (200, 60, 14), (200, 60, 100), (3, 4, 100)],  # last exceeds the data
+    "n_groups,max_size,horizons",
+    [
+        (200, 60, [1]),
+        (200, 60, list(range(1, 15))),
+        (200, 60, [2, 7, 30]),
+        (200, 60, list(range(1, 101))),
+        (3, 4, [1, 3, 100]),  # last exceeds the data
+    ],
 )
-def test_expand_target_matches_loop(dtype, min_size, n_groups, max_size, max_horizon):
+def test_expand_target_matches_loop(dtype, min_size, n_groups, max_size, horizons):
     ga = _random_ga(np.random.default_rng(0), dtype, n_groups, max_size, min_size)
-    expanded = ga.expand_target(max_horizon)
-    expected = _ref_expand_target(ga, max_horizon)
+    expanded = ga.expand_target(horizons)
+    expected = _ref_expand_target(ga, horizons)
     np.testing.assert_array_equal(expanded, expected)
     assert expanded.dtype == expected.dtype
     assert expanded.flags.f_contiguous
@@ -269,7 +276,7 @@ def test_empty_grouped_array(dtype):
         assert subset.data.size == 0
         assert subset.data.dtype == dtype
         assert subset.indptr.dtype == np.int32
-    assert ga.expand_target(3).shape == (0, 3)
+    assert ga.expand_target([1, 2, 3]).shape == (0, 3)
     new_values = np.arange(3, dtype=dtype)
     appended = ga.append_several(np.array([1, 2]), new_values, np.array([True, True]))
     _assert_same_ga(

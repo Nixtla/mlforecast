@@ -94,7 +94,7 @@ def _direct(engine="pandas"):
     fcst.fit(
         df,
         static_features=STATICS,
-        max_horizon=H,
+        horizons=H,
         fitted=True,
         prediction_intervals=intervals,
     )
@@ -109,7 +109,7 @@ def _direct(engine="pandas"):
         step_size=3,
         refit=False,
         static_features=STATICS,
-        max_horizon=H,
+        horizons=H,
         fitted=True,
         prediction_intervals=intervals,
         level=[90],

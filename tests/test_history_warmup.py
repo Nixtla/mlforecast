@@ -183,15 +183,15 @@ def test_history_warmup_multioutput_models():
     series = _gen("pandas")[["unique_id", "ds", "y"]]
 
     fitted = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 7])
-    fitted.fit(series.copy(), max_horizon=H)
+    fitted.fit(series.copy(), horizons=H)
     expected = fitted.predict(H)
 
     warmed = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 7])
     warmed.models_ = fitted.models_
-    warmed.history_warmup(series.copy(), max_horizon=H)
+    warmed.history_warmup(series.copy(), horizons=H)
     _assert_preds_equal(expected, warmed.predict(H))
 
-    # without max_horizon the existing model-shape guard fires
+    # without horizons the existing model-shape guard fires
     unshaped = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 7])
     unshaped.models_ = fitted.models_
     unshaped.history_warmup(series.copy())
@@ -203,11 +203,11 @@ def test_history_warmup_preserves_prototype_metadata():
     """Re-warming an already fitted instance keeps its model-shape metadata."""
     series = _gen("pandas")[["unique_id", "ds", "y"]]
     fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1, 7])
-    fcst.fit(series.copy(), max_horizon=H)
+    fcst.fit(series.copy(), horizons=H)
     expected = fcst.predict(H)
 
     fcst.history_warmup(series.copy())
-    assert fcst.ts.max_horizon == H
+    assert fcst.ts._horizons == list(range(1, H + 1))
     _assert_preds_equal(expected, fcst.predict(H))
 
 
@@ -220,9 +220,8 @@ def test_history_warmup_requires_models_for_predict():
 
 def test_history_warmup_preserves_horizon_features_shape():
     """Re-warming an already-fitted instance with `horizon_features` but no
-    explicit `max_horizon`/`horizons` must resolve against the preserved
-    shape instead of raising ("only supported when using max_horizon or
-    horizons")."""
+    explicit `horizons` must resolve against the preserved shape instead of
+    raising ("only supported when using `horizons`")."""
     df = _gen("pandas")[["unique_id", "ds", "y"]]
     df["exog_h1"] = df["y"] * 0.9
     df["exog_h2"] = df["y"] * 0.7
@@ -232,7 +231,7 @@ def test_history_warmup_preserves_horizon_features_shape():
     fcst.fit(
         df.copy(),
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features=horizon_features,
     )
     expected = fcst.horizon_features_
@@ -241,7 +240,19 @@ def test_history_warmup_preserves_horizon_features_shape():
         df.copy(), static_features=[], horizon_features=horizon_features
     )
     assert fcst.horizon_features_ == expected
-    assert fcst.ts.max_horizon == H
+    assert fcst.ts._horizons == list(range(1, H + 1))
+
+
+def test_history_warmup_rejects_horizon_features_of_untrained_horizons():
+    df = _gen("pandas")[["unique_id", "ds", "y"]]
+    df["exog_h1"] = df["y"] * 0.9
+    df["exog_h2"] = df["y"] * 0.7
+    fcst = MLForecast(models=[LinearRegression()], freq="D", lags=[1])
+    fcst.fit(df.copy(), static_features=[], horizons=[1, 3])
+    with pytest.raises(ValueError, match=r"configured horizons are \[1, 3\]"):
+        fcst.history_warmup(
+            df.copy(), static_features=[], horizon_features={2: ["exog_h2"]}
+        )
 
 
 def test_history_warmup_preserved_horizon_features_missing_cols():
@@ -259,7 +270,7 @@ def test_history_warmup_preserved_horizon_features_missing_cols():
     fcst.fit(
         df.copy(),
         static_features=[],
-        max_horizon=H,
+        horizons=H,
         horizon_features=horizon_features,
     )
 

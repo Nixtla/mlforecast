@@ -356,3 +356,17 @@ def test_distributed_allows_local_transforms():
         lags=[1, 2],
         lag_transforms={1: [RollingMean(window_size=7)]},
     )
+
+
+def test_options_are_keyword_only():
+    fcst = DistributedMLForecast(
+        models=[DaskLGBMForecast(verbosity=-1, random_state=0)], freq="D", lags=[1]
+    )
+    calls = [
+        lambda: fcst.fit(None, "unique_id"),
+        lambda: fcst.preprocess(None, "unique_id"),
+        lambda: fcst.cross_validation(None, 2, 1, "unique_id"),
+    ]
+    for call in calls:
+        with pytest.raises(TypeError, match="positional argument"):
+            call()
