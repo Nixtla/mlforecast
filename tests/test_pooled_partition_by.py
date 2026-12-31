@@ -17,6 +17,7 @@ from mlforecast.lag_transforms import (
     LookupLag,
     Offset,
     RollingMean,
+    SeasonalRollingMean,
 )
 
 
@@ -76,6 +77,7 @@ def test_global_and_bucket_by_exclusive():
     "make_tfm",
     [
         lambda bucket_by: RollingMean(3, bucket_by=bucket_by),
+        lambda bucket_by: SeasonalRollingMean(2, 3, bucket_by=bucket_by),
         lambda bucket_by: ExpandingMean(bucket_by=bucket_by),
         lambda bucket_by: ExponentiallyWeightedMean(0.5, bucket_by=bucket_by),
     ],
@@ -87,7 +89,10 @@ def test_empty_bucket_by_raises(make_tfm, bucket_by):
 
 
 def test_time_agg_requires_pooled_scope():
-    with pytest.raises(ValueError, match="pooled scope"):
+    with pytest.raises(
+        ValueError,
+        match="time_agg requires a pooled scope: global_=True or bucket_by without the id column",
+    ):
         RollingMean(3, time_agg="sum")
     # EWM's default time_agg is allowed per series
     ExponentiallyWeightedMean(0.5)
@@ -142,7 +147,13 @@ def test_feature_names(tfm, name):
         (LookupLag(bucket_by=["unique_id"]), "use `Lag` instead"),
         (
             RollingMean(3, bucket_by=["unique_id", "promo"], time_agg="sum"),
-            "time_agg requires a bucket_by without",
+            "time_agg requires a pooled scope: global_=True or bucket_by without 'unique_id'",
+        ),
+        (
+            ExponentiallyWeightedMean(
+                0.5, bucket_by=["unique_id", "promo"], time_agg="sum"
+            ),
+            "time_agg requires a pooled scope: global_=True or bucket_by without 'unique_id'",
         ),
         (
             Offset(RollingMean(3, bucket_by=["unique_id"]), 1),
@@ -210,6 +221,48 @@ def test_min_samples_default_with_id_in_key():
     }
     assert kernels[("promo", "unique_id")].min_samples() == 1
     assert kernels[("promo",)].min_samples() == 3
+
+
+def test_predict_with_kernels_saved_before_min_samples(tmp_path):
+    df = _panel()
+    fcst = MLForecast(
+        models=[HistGradientBoostingRegressor(max_iter=5)],
+        freq=1,
+        lags=[1],
+        lag_transforms={
+            1: [
+                RollingMean(3, bucket_by=["unique_id", "promo"]),
+                RollingMean(3, bucket_by=["promo"]),
+                SeasonalRollingMean(2, 2, bucket_by=["promo"]),
+                ExpandingMean(bucket_by=["promo"]),
+            ]
+        },
+    )
+    fcst.fit(df, static_features=["brand"], dropna=False)
+    X_df = _future(df, 3)
+    expected = fcst.predict(3, X_df=X_df)
+
+    def min_samples(ts):
+        return [
+            leaf._pooled_kernel.min_samples()
+            for leaves in ts._get_pooled_tfms().values()
+            for leaf in leaves
+        ]
+
+    expected_min_samples = min_samples(fcst.ts)
+    path = tmp_path / "ts.pkl"
+    fcst.ts.save(path)
+    fcst.ts = TimeSeries.load(path)
+    # put each kernel in its pre-refactor state: no _min_samples, only id_in_key
+    for key, leaves in fcst.ts._get_pooled_tfms().items():
+        for leaf in leaves:
+            del leaf._pooled_kernel._min_samples
+            leaf._pooled_kernel.id_in_key = "unique_id" in key
+    fcst.ts.save(path)
+    fcst.ts = TimeSeries.load(path)
+
+    assert min_samples(fcst.ts) == expected_min_samples
+    pd.testing.assert_frame_equal(fcst.predict(3, X_df=X_df), expected)
 
 
 @pytest.mark.parametrize("static", [True, False])

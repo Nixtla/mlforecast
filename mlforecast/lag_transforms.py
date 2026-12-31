@@ -97,6 +97,31 @@ class _BaseLagTransform(BaseEstimator):
             return "the transform with min_samples=1 and without bucket_by"
         return "the transform without bucket_by"
 
+    def _resolved_min_samples(self, id_in_key: bool = False) -> int:  # noqa: ARG002
+        """Effective minimum observations for pooled evaluation."""
+        return 1
+
+    def _validate_time_agg(
+        self,
+        id_col: Optional[str] = None,
+        feature_name: Optional[str] = None,
+    ) -> None:
+        """Ensure ``time_agg`` is only used on a pooled scope without the id."""
+        if self.time_agg is None or self.time_agg in self._per_series_time_aggs:
+            return
+        if not self._is_pooled:
+            raise ValueError(
+                "time_agg requires a pooled scope: global_=True or "
+                "bucket_by without the id column."
+            )
+        if id_col is not None and id_col in self._bucket_cols():
+            suffix = f" Found in: {feature_name}." if feature_name else ""
+            raise ValueError(
+                "time_agg requires a pooled scope: global_=True or "
+                f"bucket_by without '{id_col}', since each (bucket, timestamp) "
+                f"has a single row.{suffix}"
+            )
+
     def _init_pooled_scope(
         self,
         global_: bool,
@@ -128,11 +153,7 @@ class _BaseLagTransform(BaseEstimator):
             if time_agg not in _TIME_AGGS:
                 allowed = f"one of {_TIME_AGGS}" + (" or None" if allow_none else "")
                 raise ValueError(f"time_agg must be {allowed}; got {time_agg!r}.")
-            if time_agg not in self._per_series_time_aggs and not self._is_pooled:
-                raise ValueError(
-                    "time_agg requires a pooled scope: set global_=True or "
-                    "bucket_by=[...]."
-                )
+            self._validate_time_agg()
         if min_samples == 0 and self._is_pooled:
             _warn(
                 "min_samples=0 with pooled transforms (global_/bucket_by) "
@@ -406,6 +427,15 @@ class _RollingBase(_BaseLagTransform):
         self.min_samples = min_samples
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
 
+    def _resolved_min_samples(self, id_in_key: bool = False) -> int:
+        if self.min_samples is not None:
+            return self.min_samples
+        # a bucket keyed by the id holds a single series, so requiring a full
+        # window of observations would blank out most of the partition
+        if id_in_key:
+            return 1
+        return self.window_size
+
     @property
     def update_samples(self) -> int:
         return self._lag + self.window_size
@@ -512,6 +542,15 @@ class _Seasonal_RollingBase(_BaseLagTransform):
         self.window_size = window_size
         self.min_samples = min_samples
         self._init_pooled_scope(global_, bucket_by, time_agg, min_samples)
+
+    def _resolved_min_samples(self, id_in_key: bool = False) -> int:
+        if self.min_samples is not None:
+            return self.min_samples
+        # a bucket keyed by the id holds a single series, so requiring a full
+        # window of observations would blank out most of the partition
+        if id_in_key:
+            return 1
+        return self.window_size
 
     @property
     def update_samples(self) -> int:
