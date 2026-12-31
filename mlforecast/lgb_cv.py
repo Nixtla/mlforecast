@@ -579,7 +579,8 @@ class LightGBMCV:
                 self.cv_preds_ = pd.concat(
                     [f.result().assign(window=i) for i, f in enumerate(futures)]
                 )
-        self.ts._fit(
+        # warms the lag transforms, which `predict` only updates
+        self.ts.history_warmup(
             df,
             id_col=id_col,
             time_col=time_col,
