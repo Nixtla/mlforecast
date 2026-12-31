@@ -47,7 +47,7 @@ the original ``MLForecast`` instance.
 
 Stages and the keyword arguments they carry:
 
-- ``preprocess``, ``fit``, ``fit_models``, ``predict``, ``cross_validation``: the bound arguments of the method call.
+- ``preprocess``, ``fit``, ``fit_models``, ``predict``, ``cross_validation``: the bound arguments of the method call. For direct models ``fit_models`` has ``X`` and ``y`` set to None, since each horizon has its own (see ``fit_model``), and with ``fitted=True`` it includes computing the fitted values.
 - ``fit_model``: ``name``, ``model``, ``X``, ``y``, ``fit_kwargs`` and ``h`` (1-indexed horizon for direct models, None otherwise). Emitted once per estimator ``fit`` call.
 - ``predict_model``: ``name`` and ``model`` (a dict keyed by 1-indexed horizon for direct models). Emitted once per model and covers its feature updates too. Its result is the model's predictions as a flat array ordered by series and then step, before target transforms are inverted.
 - ``cv_window``: ``i_window`` and ``cutoffs``.
