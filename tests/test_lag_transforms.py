@@ -49,6 +49,24 @@ def test_offset_name_and_transform(grouped_array):
     np.testing.assert_allclose(transformed, expected)
 
 
+def test_offset_of_combine(grouped_array):
+    def combined():
+        return Combine(ExpandingMean(), RollingMean(3), operator.sub)
+
+    shifted = Offset(combined(), 2)._set_core_tfm(1)
+    expected = combined()._set_core_tfm(3)
+    np.testing.assert_allclose(
+        shifted.transform(grouped_array), expected.transform(grouped_array)
+    )
+
+    # Split and reassemble the series before the next forecast step.
+    parts = np.array_split(np.arange(len(grouped_array)), 2)
+    stacked = Offset.stack([shifted.take(idx) for idx in parts])
+    np.testing.assert_allclose(
+        stacked.update(grouped_array), expected.update(grouped_array)
+    )
+
+
 def test_combine_name_and_transform(grouped_array):
     comb = Combine(Lag(1), Lag(2), operator.truediv)
     assert comb._get_name(1) == "lag1_truediv_lag2"
