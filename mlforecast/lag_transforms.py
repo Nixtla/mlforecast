@@ -816,7 +816,9 @@ class Combine(_BaseLagTransform):
 
     @property
     def update_samples(self):
-        return max(self.tfm1.update_samples, self.tfm2.update_samples)
+        samples = (self.tfm1.update_samples, self.tfm2.update_samples)
+        # -1 means the transform needs the whole history
+        return -1 if min(samples) <= 0 else max(samples)
 
     @property
     def _pooled_retention(self) -> Optional[int]:
