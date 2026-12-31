@@ -31,11 +31,11 @@ _Transform = TypeVar("_Transform")
 
 
 def _bare_instance(obj: _Transform) -> _Transform:
-    """An instance of `obj`'s class with no attributes set.
+    """Build a cold clone of a built-in transform without calling __init__.
 
-    Calling the constructor instead would downgrade a user subclass whose
-    `__init__` takes different arguments, so clones start from this and copy
-    over the arguments they know about.
+    Only exact built-in types can be reconstructed from known arguments.
+    Subclasses may have extra configuration, so their inherited clone hooks
+    fall back to the base class deepcopy.
     """
     return type(obj).__new__(type(obj))
 
@@ -125,6 +125,8 @@ class Differences(_BaseGroupedArrayTargetTransform):
         self.differences = list(differences)
 
     def _clone(self) -> "Differences":
+        if type(self) is not Differences:
+            return super()._clone()
         out = _bare_instance(self)
         out.differences = list(self.differences)
         return out
@@ -232,6 +234,8 @@ class AutoDifferences(_BaseGroupedArrayTargetTransform):
         self.scaler_ = core_scalers.AutoDifferences(max_diffs)
 
     def _clone(self) -> "AutoDifferences":
+        if type(self) is not AutoDifferences:
+            return super()._clone()
         out = _bare_instance(self)
         out.scaler_ = core_scalers.AutoDifferences(self.scaler_.max_diffs)
         return out
@@ -368,6 +372,8 @@ class AutoSeasonalDifferences(AutoDifferences):
         )
 
     def _clone(self) -> "AutoSeasonalDifferences":
+        if type(self) is not AutoSeasonalDifferences:
+            return super()._clone()
         out = _bare_instance(self)
         out.scaler_ = core_scalers.AutoSeasonalDifferences(
             season_length=self.scaler_.season_length,
@@ -403,6 +409,8 @@ class AutoSeasonalityAndDifferences(AutoDifferences):
         )
 
     def _clone(self) -> "AutoSeasonalityAndDifferences":
+        if type(self) is not AutoSeasonalityAndDifferences:
+            return super()._clone()
         out = _bare_instance(self)
         out.max_diffs = self.max_diffs
         out.scaler_ = core_scalers.AutoSeasonalityAndDifferences(
@@ -455,6 +463,13 @@ class _BaseLocalScaler(_BaseGroupedArrayTargetTransform):
         return GroupedArray(transformed, ga.indptr)
 
     def _clone(self) -> "_BaseLocalScaler":
+        if type(self) not in (
+            LocalStandardScaler,
+            LocalMinMaxScaler,
+            LocalRobustScaler,
+            LocalBoxCox,
+        ):
+            return super()._clone()
         # an unfitted local scaler is its factory; `scaler_` is what fit builds
         out = _bare_instance(self)
         out.scaler_factory = self.scaler_factory
@@ -506,6 +521,8 @@ class GlobalSklearnTransformer(BaseTargetTransform):
         self.transformer = transformer
 
     def clone(self) -> "GlobalSklearnTransformer":
+        if type(self) is not GlobalSklearnTransformer:
+            return super().clone()
         out = _bare_instance(self)
         out.transformer = self.transformer
         return out
