@@ -1015,3 +1015,38 @@ def test_load_older_layout_raises(tmp_path):
         )
     with pytest.raises(ValueError, match="saved by an older version"):
         MLForecast.load(tmp_path)
+
+
+@pytest.mark.parametrize("artifact", ["calibration", "transfer"])
+def test_load_pre_interval_refactor_layout_raises(tmp_path, artifact):
+    import cloudpickle
+
+    from mlforecast.conformal_prediction import (
+        Calibration,
+        TransferResult,
+        TransferState,
+    )
+
+    series = generate_daily_series(2, min_length=20, max_length=20)
+    MLForecast(models=LinearRegression(), freq="D", lags=[1]).fit(series).save(tmp_path)
+    path = tmp_path / "intervals.pkl"
+    with path.open("rb") as f:
+        intervals = cloudpickle.load(f)
+    # Recreate the instance attributes emitted before the interval refactor.
+    # Pickle restores instance attributes without calling the new constructor.
+    if artifact == "calibration":
+        calibration = Calibration.__new__(Calibration)
+        calibration.__dict__.update(scores=pd.DataFrame(), source_scales={})
+        intervals["calibration"] = calibration
+        intervals["settings"] = PredictionIntervals(h=1)
+    else:
+        result = TransferResult.__new__(TransferResult)
+        result.__dict__.update(
+            cs_df=pd.DataFrame(), h=1, signed=True, target_scales=None
+        )
+        intervals["transfer"] = TransferState(result=result)
+    with path.open("wb") as f:
+        cloudpickle.dump(intervals, f)
+
+    with pytest.raises(ValueError, match="Refit the model and save it again"):
+        MLForecast.load(tmp_path)
