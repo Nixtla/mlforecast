@@ -2208,8 +2208,19 @@ class TimeSeries:
                         "You can get the expected structure by running `MLForecast.make_future_dataframe(h)` "
                         "or get the missing combinations in your current `X_df` by running `MLForecast.get_missing_future(h, X_df)`."
                     )
+                X_df = ufp.sort(X_df, [order_col, self.time_col])
+                expected_order = np.repeat(np.arange(len(self.uids)), horizon)
+                expected_times = ufp.time_ranges(starts, self.freq, periods=horizon)
+                if (
+                    not np.array_equal(X_df[order_col].to_numpy(), expected_order)
+                    or not (X_df[self.time_col] == expected_times).all()
+                ):
+                    raise ValueError(
+                        "Found duplicate or unexpected inputs in X_df. "
+                        "It should have exactly one row per id and timestamp in the forecast horizon.\n"
+                        "You can get the expected structure by running `MLForecast.make_future_dataframe(h)`."
+                    )
                 if future_input_cols:
-                    X_df = ufp.sort(X_df, [order_col, self.time_col])
                     X_df = ufp.drop_columns(
                         X_df,
                         [self.id_col, self.time_col, "_start", "_end", order_col],
